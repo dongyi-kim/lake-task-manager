@@ -22,6 +22,19 @@ from app.tracking.activity import project_activity
 from app.tracking.scope import module_candidates
 from app.tracking.diagnostics import collection_funnel, issue_counts
 from app.tracking.storage import TrackingStore, encode
+from app.tracking import limits
+from app.tracking.progress import collection_progress
+
+
+class CollectionPressure(UpstreamBusy):
+    """Local memory pressure requires a metadata-only pause, unlike Jira busy."""
+
+
+def check_collection_pressure():
+    try:
+        resource_pressure.check()
+    except UpstreamBusy as exc:
+        raise CollectionPressure(str(exc)) from exc
 
 
 class TrackingManager:
@@ -31,6 +44,7 @@ class TrackingManager:
         self.plan_loader, self.people_loader = plan_loader, people_loader
         self.lock = threading.RLock()
         self.page_slots = threading.BoundedSemaphore(2)
+        self.result_slots = threading.BoundedSemaphore(1)
         self.workers, self.controls, self.summary_locks = {}, {}, {}
         self._active_run = None
 
@@ -60,7 +74,11 @@ class TrackingManager:
         pending = missing - attempted.get((owner, scope), set())
         if pending and callable(getattr(self.client, "remember_display_name", None)):
             observations = {}
-            for snapshot in self.store.recent(owner, scope):
+            try:
+                name_snapshots = self.store.recent(owner, scope, limit=1)
+            except limits.TrackingLimitReached:
+                name_snapshots = []  # Oversized old reports must not disable query options.
+            for snapshot in name_snapshots:
                 for uid, observation in tracking_name_observations(snapshot, people=pending).items():
                     if uid not in observations or observations[uid][1] < observation[1]:
                         observations[uid] = observation
@@ -98,7 +116,7 @@ class TrackingManager:
             raise ValueError("설정에 없는 모듈이 포함되어 있습니다.")
         return request
 
-    def create(self, body, *, background=True):
+    def create(self, body, *, background=True, lightweight=False):
         owner, scope = self.authorize()
         request = self.validate(body)
         _, upper = period_bounds(request["startDate"], request["endDate"])
@@ -109,7 +127,8 @@ class TrackingManager:
                     "metrics": {"restRequests": 0, "requestBytes": 0, "responseBytes": 0, "retries": 0,
                         "cacheHits": 0, "elapsedMs": 0, "firstResultMs": None, "mcpCalls": 0, "llmTokens": 0,
                         "scope": "collection", "byteMeasurement": "utf8-json-payload", "authorizationRequestsIncluded": False},
-                    "issues": [], "events": [], "tree": [], "errors": []}
+                    "issues": [], "events": [], "tree": [], "errors": [],
+                    "resultRevision": 0, "progress": collection_progress("discovery")}
         # Reserve before persistence: overload must not accumulate queued runs or
         # threads retaining another collector's full checkpoint graph.
         reservation = self._reserve(snapshot["id"])
@@ -119,22 +138,56 @@ class TrackingManager:
         except BaseException:
             self._release(snapshot["id"], reservation)
             raise
-        return self.get(snapshot["id"])
+        return self._reply(snapshot["id"], lightweight)
+
+    def _owned_status(self, run_id):
+        owner, scope = self.authorize()
+        stored_owner, stored_scope, snapshot = self.store.status(run_id)
+        if (owner, scope) != (stored_owner, stored_scope):
+            raise PermissionError("다른 Jira 계정 또는 연결의 수집 결과입니다.")
+        return snapshot
+
+    def status(self, run_id):
+        return self._owned_status(run_id)
+
+    def _reply(self, run_id, lightweight):
+        return self.status(run_id) if lightweight else self.get(run_id)
 
     def _owned(self, run_id, *, checkpoint_fields=None):
         owner, scope = self.authorize()
+        stored_owner, stored_scope, _ = self.store.status(run_id)
+        if (owner, scope) != (stored_owner, stored_scope):
+            raise PermissionError("다른 Jira 계정 또는 연결의 수집 결과입니다.")
         stored_owner, stored_scope, snapshot, checkpoint = self.store.read(run_id, checkpoint_fields=checkpoint_fields)
         if owner != stored_owner or scope != stored_scope:
             raise PermissionError("다른 Jira 계정 또는 연결의 수집 결과입니다.")
         return snapshot, checkpoint
 
     def get(self, run_id):
-        snapshot, checkpoint = self._owned(run_id, checkpoint_fields=("issues", "sources"))
-        return present_comments(snapshot, self.client, checkpoint)
+        if not self.result_slots.acquire(blocking=False):
+            raise UpstreamBusy("Tracking 결과를 읽고 있습니다. 잠시 후 다시 시도해 주세요.")
+        try:
+            resource_pressure.check()
+            snapshot, checkpoint = self._owned(run_id, checkpoint_fields=("issues", "sources"))
+            result = present_comments(snapshot, self.client, checkpoint)
+            limits.require_size(result, limits.MAX_SNAPSHOT_BYTES, "result")
+            return result
+        finally:
+            self.result_slots.release()
 
-    def list(self):
+    def list(self, *, lightweight=False):
         owner, scope = self.authorize()
-        return [project_activity(snapshot) for snapshot in self.store.recent(owner, scope)]
+        if lightweight:
+            return self.store.recent(owner, scope, lightweight=True)
+        if not self.result_slots.acquire(blocking=False):
+            raise UpstreamBusy("Tracking 결과를 읽고 있습니다. 잠시 후 다시 시도해 주세요.")
+        try:
+            resource_pressure.check()
+            result = [project_activity(snapshot) for snapshot in self.store.recent(owner, scope)]
+            limits.require_size(result, limits.MAX_SNAPSHOT_BYTES, "recent results")
+            return result
+        finally:
+            self.result_slots.release()
 
     def _reserve(self, run_id):
         with self.lock:
@@ -159,14 +212,10 @@ class TrackingManager:
         except Exception as exc:
             # Setup (plan/checkpoint loading) precedes _work's collection try.
             # Preserve the latest durable groups and expose an explicit retry.
-            with self.store.lock:
-                _, _, snapshot, cp = self.store.read(run_id)
-                snapshot["status"] = "cancelled" if signal.is_set() else "paused"
-                snapshot["coverage"]["complete"] = False
-                snapshot["updatedAt"] = datetime.now(KST).isoformat()
-                snapshot["errors"] = [{"source": "runtime", "reason": type(exc).__name__,
-                                       "message": "수집이 중단되었습니다. 이어서 수집할 수 있습니다."}]
-                self.store.save(run_id, snapshot, cp)
+            owner, scope, _ = self.store.status(run_id)
+            self.store.set_state(run_id, owner, scope, "cancelled" if signal.is_set() else "paused",
+                [{"source": "runtime", "reason": type(exc).__name__,
+                  "message": str(exc) if isinstance(exc, limits.TrackingLimitReached) else "수집이 중단되었습니다. 이어서 수집할 수 있습니다."}])
         finally:
             self._release(run_id, signal)
 
@@ -181,12 +230,12 @@ class TrackingManager:
                 return
         self._execute(run_id)
 
-    def resume(self, run_id, *, background=True):
+    def resume(self, run_id, *, background=True, lightweight=False):
         # Inspect status without decoding any raw/source/analysis checkpoint.
         # Only the admitted collector may load the full resume graph.
-        snapshot, _ = self._owned(run_id, checkpoint_fields=())
+        snapshot = self._owned_status(run_id)
         if snapshot["status"] == "complete":
-            return self.get(run_id)
+            return self._reply(run_id, lightweight)
         if snapshot["status"] == "cancelled":
             raise ValueError("취소된 수집은 새 조회로 시작해 주세요.")
         with self.lock:
@@ -194,46 +243,46 @@ class TrackingManager:
             if not already_active:
                 reservation = self._reserve(run_id)
         if already_active:
-            return self.get(run_id)
+            return self._reply(run_id, lightweight)
         try:
-            snapshot, cp = self._owned(run_id)
+            snapshot = self._owned_status(run_id)
             if snapshot["status"] == "complete":
                 self._release(run_id, reservation)
-                del snapshot, cp
-                return self.get(run_id)
-            if snapshot["status"] == "cancelled":
+                return self._reply(run_id, lightweight)
+            if snapshot["status"] == "cancelled" or reservation.is_set():
                 raise ValueError("취소된 수집은 새 조회로 시작해 주세요.")
             if snapshot["status"] not in ("queued", "running"):
                 snapshot["metrics"]["retries"] += 1
                 snapshot["status"] = "queued"
                 snapshot["errors"] = []
-                self.store.save(run_id, snapshot, cp)
+                with self.store.lock:
+                    if reservation.is_set():
+                        raise ValueError("취소된 수집은 새 조회로 시작해 주세요.")
+                    self.store.save_status(run_id, snapshot)
             # Do not retain a second full graph in this caller while _work loads
             # the checkpoint on its collector thread.
-            del snapshot, cp
+            del snapshot
             self._start(run_id, background=background)
         except BaseException:
             self._release(run_id, reservation)
             raise
-        return self.get(run_id)
+        return self._reply(run_id, lightweight)
 
-    def cancel(self, run_id):
+    def cancel(self, run_id, *, lightweight=False):
         # Authenticate before taking the storage lock: authorization may do I/O.
         # Serialize the checkpoint read/write with collector persistence so a
         # cancellation cannot replace newer completed groups with an older copy.
         owner, scope = self.authorize()
-        with self.store.lock:
-            stored_owner, stored_scope, snapshot, cp = self.store.read(run_id)
-            if owner != stored_owner or scope != stored_scope:
-                raise PermissionError("다른 Jira 계정 또는 연결의 수집 결과입니다.")
-            if snapshot["status"] != "complete":
-                with self.lock:
-                    signal = self.controls.get(run_id)
-                    if signal is not None:
-                        signal.set()
-                snapshot["status"] = "cancelled"
-                self.store.save(run_id, snapshot, cp)
-        return present_comments(snapshot, self.client, cp)
+        stored_owner, stored_scope, snapshot = self.store.status(run_id)
+        if owner != stored_owner or scope != stored_scope:
+            raise PermissionError("다른 Jira 계정 또는 연결의 수집 결과입니다.")
+        if snapshot["status"] != "complete":
+            with self.lock:
+                signal = self.controls.get(run_id)
+                if signal is not None:
+                    signal.set()
+            self.store.set_state(run_id, owner, scope, "cancelled")
+        return self._reply(run_id, lightweight)
 
     def wait(self, run_id, timeout=60):
         with self.lock:
@@ -267,8 +316,26 @@ class TrackingManager:
         snapshot["status"] = "running"
         snapshot["errors"] = []
         analyzed = dict(cp.get("analyzed") or {})
+        preserve_checkpoint = False
+        progress_written = 0.0
+
+        def progress(stage, processed=0, total=None, current_issue=None):
+            nonlocal progress_written
+            with self.store.lock:
+                previous_stage = snapshot.get("progress", {}).get("stage")
+                snapshot["progress"] = collection_progress(stage, processed, total, current_issue)
+                snapshot["updatedAt"] = snapshot["progress"]["updatedAt"]
+                snapshot["metrics"]["elapsedMs"] = initial_elapsed + round((time.monotonic() - started) * 1000)
+                if signal.is_set():
+                    snapshot["status"] = "cancelled"
+                now = time.monotonic()
+                if (stage != previous_stage or not progress_written or now - progress_written >= .5
+                        or total is not None and processed == total or signal.is_set()):
+                    self.store.save_status(run_id, snapshot)
+                    progress_written = now
 
         def persist():
+            check_collection_pressure()
             snapshot["updatedAt"] = datetime.now(KST).isoformat()
             snapshot["metrics"]["elapsedMs"] = initial_elapsed + round((time.monotonic() - started) * 1000)
             # A concurrent cancel must survive the completion of an in-flight REST request.
@@ -280,13 +347,20 @@ class TrackingManager:
         def check():
             if signal.is_set():
                 raise CancelledError()
-            resource_pressure.check()
+            check_collection_pressure()
             actual_owner, actual_scope = self.authorize()
             if actual_owner != owner or actual_scope != scope:
                 raise PermissionError("수집 중 Jira 계정 또는 연결이 변경되었습니다.")
 
         namespace = hashlib.sha256((scope + ":" + owner).encode()).hexdigest()
         source = TrackingSource(self.client, self.store, namespace, snapshot["metrics"], check, persist, self.page_slots)
+        def source_progress(stage, processed=0, total=None, current_issue=None):
+            # Search is also used for hydration and hierarchy; those pages must
+            # not relabel a later phase as global candidate discovery.
+            if stage == "discovery" and snapshot.get("progress", {}).get("stage") != "discovery":
+                return
+            progress(stage, processed, total, current_issue)
+        source.progress = source_progress
         fields = ",".join(dict.fromkeys(["summary", "issuetype", "status", "assignee", "creator", "reporter", "created", "updated", "parent", "components", "subtasks", self.client.s.epic_link_field_id, "comment"]))
         plan = self.plan_loader()
         selected_modules = set(request["modules"])
@@ -306,6 +380,7 @@ class TrackingManager:
                          if not selected_modules or task["module"] in selected_modules for e in task.get("epics", [])}
 
         def publish(queries_complete=False):
+            check_collection_pressure()
             active = [record["issue"] for record in analyzed.values()
                       if record["issue"].get("inScope") or record["issue"].get("scopeUncertain")]
             all_raw = cp["issues"]
@@ -364,6 +439,7 @@ class TrackingManager:
                     needed.update((parent_issue.get("parentKey"), parent_issue.get("epicKey")))
             result = build_result(active + ancestors, event_list, plan, request["modules"], complete)
             snapshot.update(result)
+            snapshot["resultRevision"] = int(snapshot.get("resultRevision") or 0) + 1
             snapshot["coverage"] = {"complete": complete, "queriesComplete": queries_complete,
                 "issuesTotal": len(candidates), "issuesComplete": sum(bool(r["issue"]["coverage"]["complete"]) for r in analyzed.values()),
                 "candidatesDiscovered": cp.get("discoveredTotal", len(candidates)),
@@ -383,6 +459,7 @@ class TrackingManager:
         try:
             with background_upstream():
                 check()
+                progress("discovery")
                 categories = source.statuses()
                 projects = getattr(self.client.s, "search_jira_projects", [self.client.s.project_key])
                 if not projects:
@@ -443,6 +520,7 @@ class TrackingManager:
                 discovered = list({raw["key"]: raw for raw in discovered}.values())
                 cp["discoveredTotal"] = len(discovered)
                 collection_stages["discovery"] = {**issue_counts(discovered, voc_component), "complete": True}
+                progress("scope", 0, len(discovered))
                 if selected_modules:
                     parents = cp.setdefault("scopeParents", {})
                     attempted = set()
@@ -468,6 +546,7 @@ class TrackingManager:
                     cp["issues"].update(parents)
                     discovered = scoped
                 collection_stages["module"] = {**issue_counts(discovered, voc_component), "complete": True}
+                progress("hydration", 0, len(discovered))
                 rows = source.hydrate(discovered, fields, cp["queries"], persist)
                 collection_stages["hydrated"] = {**issue_counts(rows, voc_component), "complete": True}
                 previous_candidates = set(cp.get("candidateKeys", []))
@@ -481,6 +560,7 @@ class TrackingManager:
                 for raw in rows:
                     aliases.update(identity_aliases(raw))
                 persist()
+                progress("analysis", len(analyzed), len(rows))
                 def collect(raw):
                     check()
                     key = raw["key"]
@@ -500,6 +580,10 @@ class TrackingManager:
                     local_raw["changelog"] = history
                     try:
                         comments, comments_complete = source.comments(raw, issue_cp, persist)
+                    except (limits.TrackingLimitReached, CollectionPressure):
+                        # The last saved page is authoritative. A budget pause
+                        # must not allocate a new analysis graph to report itself.
+                        raise
                     except (SessionExpired, UpstreamUnavailable, PermissionError):
                         # Preserve completed history even if the comments transport disconnects.
                         issue, events, missing = analyze_issue(local_raw, issue_cp.get("comments", []), start, upper, set(request["people"]), categories, self.client.s.epic_link_field_id, history_complete, False, aliases)
@@ -518,7 +602,8 @@ class TrackingManager:
                 results = self.client._query_scheduler.run_bounded(rows, collect, parallel_capable=parallel, cancelled=signal)
                 for index, (key, record) in enumerate(results):
                     analyzed[key] = record
-                    if index == 0 or (index + 1) % 25 == 0 or time.monotonic() - published_at >= 0.5:
+                    progress("analysis", len(analyzed), len(rows), key)
+                    if index == 0 or (index + 1) % 100 == 0 or time.monotonic() - published_at >= 5:
                         publish(True)
                         published_at = time.monotonic()
                 # A DC key/name pair may appear only in another issue's fallback history
@@ -542,6 +627,7 @@ class TrackingManager:
                 # Fetch missing current ancestors in batches. This is hierarchy context,
                 # never a reason to fetch extra history or comments.
                 previously_missing = cp.pop("hierarchyMissing", [])
+                progress("hierarchy")
                 for label in list(cp["queries"]):
                     if label.startswith("ancestors:") and any(k in label.removeprefix("ancestors:").split(",") for k in previously_missing):
                         cp["queries"].pop(label)
@@ -567,15 +653,24 @@ class TrackingManager:
                     _, _, uncertain = module_candidates(rows, selected_modules, allowed_epics, self.client.s.epic_link_field_id,
                                                         cp["issues"], **module_scope_options)
                     cp["moduleScopeUnknown"] = sorted(uncertain)
+                progress("publishing", len(analyzed), len(rows))
                 publish(True)
                 if cp.get("hierarchyMissing"):
                     snapshot["coverage"]["complete"] = False
                     snapshot["coverage"]["missing"] += [{"issueKey": k, "source": "hierarchy", "reason": "unavailable"} for k in set(cp["hierarchyMissing"])]
                     snapshot["summary"]["provisional"] = True
                 snapshot["status"] = "complete" if snapshot["coverage"]["complete"] else "partial"
+                progress("complete" if snapshot["status"] == "complete" else "publishing", len(analyzed), len(rows))
+        except (limits.TrackingLimitReached, CollectionPressure) as exc:
+            # Saving or projecting the same oversized graph again would amplify
+            # the pressure. Keep the last committed page and publish only status.
+            preserve_checkpoint = True
+            self.store.set_state(run_id, owner, scope, "cancelled" if signal.is_set() else "paused",
+                [{"source": "capacity", "reason": type(exc).__name__, "message": str(exc)}])
         except CancelledError:
             snapshot["status"] = "cancelled"
-            publish(bool(cp["queries"].get("candidates", {}).get("complete")))
+            preserve_checkpoint = True
+            self.store.set_state(run_id, owner, scope, "cancelled")
         except (SessionExpired, UpstreamUnavailable, PermissionError) as exc:
             snapshot["status"] = "paused"
             snapshot["errors"] = [{"source": "jira", "reason": type(exc).__name__, "needLogin": isinstance(exc, SessionExpired),
@@ -587,4 +682,5 @@ class TrackingManager:
                                    "message": str(exc) if isinstance(exc, (ValueError, IncompleteSource)) else "수집을 완료하지 못했습니다. 이어서 수집할 수 있습니다."}]
             publish(False)
         finally:
-            persist()
+            if not preserve_checkpoint:
+                persist()

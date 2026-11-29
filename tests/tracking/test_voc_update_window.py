@@ -139,7 +139,7 @@ def test_old_module_voc_updated_in_window_survives_all_pages_and_warm_cache(tmp_
     assert [len(re.findall(r'"(P-\d+)"', jql)) for jql in batches] == [100, 100, 100, 100, 8]
     assert set().union(*(set(re.findall(r'"(P-\d+)"', jql)) for jql in batches)) == provider.eligible_keys
     assert [[params["startAt"] for params in hydration if params["jql"] == jql] for jql in batches] == [
-        [0, 37, 74], [0, 37, 74], [0, 37, 74], [0, 37, 74], [0]]
+        [0, 25, 50, 75], [0, 25, 50, 75], [0, 25, 50, 75], [0, 25, 50, 75], [0]]
     assert cold["metrics"]["restRequests"] == cold_calls == 1 + len(discovery) + len(hydration)
     assert warm["summary"] == cold["summary"]
     assert warm["metrics"]["restRequests"] == len(provider.calls) - cold_calls == len(discovery)

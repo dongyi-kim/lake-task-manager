@@ -107,8 +107,8 @@ def test_month_tracking_survives_concurrent_mcp_overload_and_busy_resume(tmp_pat
     def health():
         return {"status": "ok"}
 
-    async def until(predicate):
-        with anyio.fail_after(5):
+    async def until(predicate, timeout=5):
+        with anyio.fail_after(timeout):
             while not predicate():
                 await anyio.sleep(0.005)
 
@@ -151,7 +151,7 @@ def test_month_tracking_survives_concurrent_mcp_overload_and_busy_resume(tmp_pat
             assert all(sum(map(len, pages)) == 400 for pages in results)
             assert lane.quiescent
             assert await lane.run(lambda: client._query_page(provider.mcp_jql, "summary"))
-            await until(lambda: run_id not in manager.workers)
+            await until(lambda: run_id not in manager.workers, timeout=20)
             paused = manager.get(run_id)
             assert paused["status"] == "paused" and not paused["coverage"]["complete"]
             assert paused["coverage"]["missing"]

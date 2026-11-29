@@ -9,6 +9,43 @@ from support.paths import STATIC_ROOT
 
 
 SCENARIOS = {
+    "tracking_status_and_history_recover_with_both_control_permits_held": r"""
+      const expired=deferred(),probe=deferred(); const calls=new Map(); let probes=0;
+      globalThis.fetch=async path=>{
+        if(path.startsWith('/api/auth/probe')) {probes++;return probe.promise;}
+        calls.set(path,(calls.get(path)||0)+1);
+        if(calls.get(path)===1) {await expired.promise;return rejected();}
+        return json({key:path});
+      };
+      const status='/api/tracking/runs/r/status',history='/api/tracking/runs?view=status';
+      const pending=Promise.all([api.raw(status),api.raw(history)]);
+      await until(()=>calls.size===2);expired.resolve();
+      await until(()=>probes===1); // Cannot wait for either owning request to release its permit.
+      probe.resolve(json({ok:true,recovered:true}));
+      assert.deepEqual(await pending,[{key:status},{key:history}]);
+      assert.equal(calls.get(status),2);assert.equal(calls.get(history),2);
+      assert.equal(probes,1);assert.equal(logins(),0);
+      assert.equal(events.filter(kind=>kind==='auth-ok').length,1);
+    """,
+    "tracking_status_and_cancel_recover_without_replaying_cancel": r"""
+      const expired=deferred(),probe=deferred(); const calls=new Map(); let probes=0;
+      globalThis.fetch=async path=>{
+        if(path.startsWith('/api/auth/probe')) {probes++;return probe.promise;}
+        calls.set(path,(calls.get(path)||0)+1);
+        if(calls.get(path)===1) {await expired.promise;return rejected();}
+        return json({key:path});
+      };
+      const status='/api/tracking/runs/r/status',cancel='/api/tracking/runs/r/cancel?view=status';
+      const pending=Promise.allSettled([api.raw(status),api.raw(cancel,{method:'POST',mutation:true})]);
+      await until(()=>calls.size===2);expired.resolve();
+      await until(()=>probes===1);probe.resolve(json({ok:true,recovered:true}));
+      const [read,write]=await pending;
+      assert.equal(read.status,'fulfilled');assert.deepEqual(read.value,{key:status});
+      assert.equal(write.status,'rejected');assert.equal(write.reason.authRecovered,true);
+      assert.equal(write.reason.uncertain,false);assert.equal(write.reason.needLogin,false);
+      assert.equal(calls.get(status),2);assert.equal(calls.get(cancel),1);
+      assert.equal(probes,1);assert.equal(logins(),0);
+    """,
     "concurrent_and_late_401_share_one_silent_probe": r"""
       const probe=deferred(), late=deferred(); let probes=0, reads=0;
       globalThis.fetch=async path => {

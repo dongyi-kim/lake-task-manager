@@ -40,6 +40,23 @@
 .tracking-reference .rf-picker-list label:hover {background:var(--tr-bg)}
 .tracking-reference input[type=checkbox] {accent-color:var(--tr-blue)}
 .tracking-reference .rf-picker-backdrop {position:fixed;inset:46px 0 0;z-index:11}
+.tracking-reference .rf-collection {flex:none;padding:10px 24px 8px;border-bottom:1px solid var(--tr-line);background:var(--tr-bg);font-size:11px;color:var(--tr-muted);font-variant-numeric:tabular-nums;word-break:keep-all;overflow-wrap:anywhere}
+.tracking-reference .rf-collection.is-paused {background:var(--tr-amber-light)}
+.tracking-reference .rf-collection-line {display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;min-height:24px}
+.tracking-reference .rf-collection-stage {display:inline-flex;align-items:baseline;gap:10px;color:var(--tr-ink);font-size:12px}
+.tracking-reference .rf-collection-stage strong {font-weight:650}
+.tracking-reference .rf-collection-stage>span {color:var(--tr-blue);font-weight:600}
+.tracking-reference .rf-collection-actions {display:flex;gap:16px;align-items:center;margin-left:auto}
+.tracking-reference .rf-collection-actions button {color:var(--tr-blue);min-height:28px;padding:2px 0;font-size:11px;text-decoration:underline;text-underline-offset:3px}
+.tracking-reference .rf-collection-progress {display:block;width:100%;height:4px;margin:6px 0 0;border:0;border-radius:2px;overflow:hidden;appearance:none;background:var(--tr-line);color:var(--tr-blue);accent-color:var(--tr-blue)}
+.tracking-reference .rf-collection-progress::-webkit-progress-bar {background:var(--tr-line);border-radius:2px}
+.tracking-reference .rf-collection-progress::-webkit-progress-value {background:var(--tr-blue);border-radius:2px}
+.tracking-reference .rf-collection-progress::-moz-progress-bar {background:var(--tr-blue);border-radius:2px}
+.tracking-reference .rf-collection-progress:indeterminate {background:linear-gradient(90deg,var(--tr-line) 0 30%,var(--tr-blue) 50%,var(--tr-line) 70% 100%);background-size:220% 100%;animation:tracking-collection-wait 1.8s linear infinite}
+.tracking-reference .rf-collection-progress:indeterminate::-webkit-progress-bar {background:transparent}
+.tracking-reference .rf-collection-note {margin:4px 0 0;color:var(--tr-amber)}
+@keyframes tracking-collection-wait {from{background-position:100% 0}to{background-position:-120% 0}}
+@media(prefers-reduced-motion:reduce) {.tracking-reference .rf-collection-progress:indeterminate {animation:none}}
 .tracking-reference .rf-run-status {min-height:32px;flex:none;display:flex;align-items:center;gap:12px;padding:6px 24px;font-size:10px;color:var(--tr-muted);background:var(--tr-bg);border-bottom:1px solid var(--tr-line);flex-wrap:wrap}
 .tracking-reference .rf-run-status strong {font-weight:600;color:var(--tr-ink)}
 .tracking-reference .rf-status-dot {width:5px;height:5px;flex:none;border-radius:50%;background:var(--tr-green);margin-right:-6px}

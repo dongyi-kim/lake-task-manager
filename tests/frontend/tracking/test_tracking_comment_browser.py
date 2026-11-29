@@ -97,18 +97,23 @@ def tracking_browser(request):
     </script></body></html>'''
     api_requests, unexpected, errors = [], [], []
     static = REPO_ROOT / "app/static"
+    run_path = '/api/tracking/runs/' + run['id']
+    run_status = {key: run.get(key) for key in ('id', 'status', 'request', 'createdAt', 'updatedAt')}
 
     def respond(route):
-        path = urlsplit(route.request.url).path
+        parsed = urlsplit(route.request.url)
+        path = parsed.path
         if path.startswith('/api/'):
-            api_requests.append((route.request.method, path))
+            target = path + ('?' + parsed.query if parsed.query else '')
+            api_requests.append((route.request.method, target))
             payloads = {
                 '/api/tracking/options': {"people": [], "modules": [], "aiEnabled": False},
-                '/api/tracking/runs': {"runs": [{"id": run['id'], "status": "complete"}]},
-                '/api/tracking/runs/saved-comments': run,
+                '/api/tracking/runs?view=status': {"runs": [run_status]},
+                run_path + '/status': run_status,
+                run_path: run,
             }
-            if route.request.method == 'GET' and path in payloads:
-                route.fulfill(json=payloads[path])
+            if route.request.method == 'GET' and target in payloads:
+                route.fulfill(json=payloads[target])
             else:
                 unexpected.append((route.request.method, path))
                 route.fulfill(status=500, json={"error": "Unexpected collection or Jira request"})
@@ -136,6 +141,8 @@ def tracking_browser(request):
                 playwright.expect(page.locator('.tracking-reference .rf-workspace').first).to_be_visible()
             except AssertionError as error:
                 raise AssertionError(f'{error}\nConsole: {errors}\nUnexpected requests: {unexpected}') from error
+            assert set(api_requests) == {('GET', '/api/tracking/options'),
+                ('GET', '/api/tracking/runs?view=status'), ('GET', run_path + '/status'), ('GET', run_path)}
             if not isinstance(getattr(request, 'param', None), dict):
                 page.get_by_role('navigation', name='업무 계층 탐색').get_by_role(
                     'button', name='소속 Epic 없음 범위 선택', exact=True,
@@ -273,7 +280,7 @@ def test_secondary_actions_open_native_dialogs_without_collecting(tracking_brows
 
     page, reads, unexpected, errors = tracking_browser
     before = list(reads)
-    trigger = page.get_by_role('button', name=re.compile('^' + re.escape(action)))
+    trigger = page.get_by_role('button', name='이 결과의 수집 범위와 비용', exact=True) if action == '수집 범위와 비용' else page.get_by_role('button', name=re.compile('^' + re.escape(action)))
     trigger.click()
     dialog = page.get_by_role('dialog')
     expect(dialog).to_be_visible()

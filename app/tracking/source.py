@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 
 from app.auth.base import UpstreamError
+from app.tracking import limits
 from app.tracking.storage import encode, encoded_size
 
 
@@ -81,6 +82,7 @@ class TrackingSource:
         self.metrics, self.check, self.persist = metrics, check, persist
         self.source_times = []
         self.page_slots = page_slots
+        self.progress = lambda stage, processed, total, current_issue=None: None
 
     @contextmanager
     def admission(self):
@@ -106,7 +108,8 @@ class TrackingSource:
             self.metrics["restRequests"] += 1
             self.metrics["requestBytes"] += encoded_size({"path": path, "params": params})
             result = provider.get_json(path, params=params) if params is not None else provider.get_json(path)
-            self.metrics["responseBytes"] += encoded_size(result)
+            size = limits.require_size(result, limits.MAX_SOURCE_BYTES, "source")
+            self.metrics["responseBytes"] += size
             self.source_times.append(time.time())
             if isinstance(result, dict) and (result.get("errorMessages") or result.get("errors")) and not result.get("key"):
                 # Some provider adapters preserve Jira's JSON validation body but not
@@ -118,6 +121,7 @@ class TrackingSource:
         key = self.key(kind, value)
         cached = self.store.source(key)
         if cached is not None:
+            limits.require_size(cached["data"], limits.MAX_SOURCE_BYTES, "source")
             self.metrics["cacheHits"] += 1
             self.source_times.append(cached["fetchedAt"])
             return cached["data"]
@@ -138,23 +142,38 @@ class TrackingSource:
                         result[str(status[field]).casefold()] = category
         return result
 
-    def search(self, jql, fields, checkpoint, save, *, expand=True, allow_cache=True):
+    def search(self, jql, fields, checkpoint, save, *, expand=True, allow_cache=True, admit_rows=None):
         pages = _canonical_pages(checkpoint, "pages", "issues", "key", "complete")
+        rich = expand or "comment" in fields.split(",")
+        limits.require_size(checkpoint, limits.MAX_CHECKPOINT_BYTES, "checkpoint")
+        if checkpoint.get("total") is not None:
+            limits.require_count(checkpoint["total"], limits.MAX_CANDIDATES, "candidates")
+        if admit_rows and checkpoint.get("issues"):
+            admit_rows(checkpoint["issues"])
         generation = self.client._jql_generation() if hasattr(self.client, "_jql_generation") else 0
         signature = {"jql": jql, "fields": fields, "generation": generation, "expand": expand}
         cache_key = self.key("search", signature)
         if allow_cache and not checkpoint.get("pages"):
             cached = self.store.source(cache_key)
             if cached:
+                limits.require_size(cached["data"], limits.MAX_CHECKPOINT_BYTES, "checkpoint")
+                for row in cached["data"].get("issues", []):
+                    limits.require_size(row, limits.MAX_SOURCE_BYTES, "source")
+                if cached["data"].get("total") is not None:
+                    limits.require_count(cached["data"]["total"], limits.MAX_CANDIDATES, "candidates")
+                if admit_rows:
+                    admit_rows(cached["data"].get("issues", []))
                 self.metrics["cacheHits"] += 1
                 self.source_times.append(cached["fetchedAt"])
                 checkpoint.update(cached["data"])
                 _canonical_pages(checkpoint, "pages", "issues", "key", "complete")
                 save()
+                if not rich:
+                    self.progress("discovery", len(checkpoint["issues"]), checkpoint.get("total"))
                 return checkpoint["issues"]
         while not checkpoint.get("complete"):
             offset = sum(page["rowCount"] for page in pages)
-            params = {"jql": jql, "fields": fields, "startAt": offset, "maxResults": 100}
+            params = {"jql": jql, "fields": fields, "startAt": offset, "maxResults": 25 if rich else 100}
             if expand and checkpoint.get("expandSupported", True):
                 params["expand"] = "changelog"
             try:
@@ -192,15 +211,25 @@ class TrackingSource:
                 raise IncompleteSource("검색 페이지에 중복되거나 식별할 수 없는 항목이 있습니다.")
             if not rows and offset < total:
                 raise IncompleteSource("검색 결과가 전체 개수보다 일찍 끝났습니다.")
-            checkpoint["total"] = total
+            limits.require_count(total, limits.MAX_CANDIDATES, "candidates")
             fetched_at = self.source_times[-1] if self.source_times else time.time()
             page["_trackingFetchedAt"] = fetched_at
             for row in rows:
                 row["_trackingFetchedAt"] = fetched_at
-            pages.append(_page_metadata(page, "issues"))
+            metadata = _page_metadata(page, "issues")
+            proposed = {**checkpoint, "total": total, "pages": [*pages, metadata],
+                        "issues": [*checkpoint.get("issues", []), *rows],
+                        "complete": offset + len(rows) == total}
+            limits.require_size(proposed, limits.MAX_CHECKPOINT_BYTES, "checkpoint")
+            if admit_rows:
+                admit_rows(rows)
+            checkpoint["total"] = total
+            pages.append(metadata)
             checkpoint["complete"] = offset + len(rows) == total
             checkpoint.setdefault("issues", []).extend(rows)
             save()
+            if not rich:
+                self.progress("discovery", offset + len(rows), total)
             if offset + len(rows) > total:
                 raise IncompleteSource("검색 전체 개수가 일치하지 않습니다.")
         self.store.put_source(cache_key, checkpoint, self.HOT_TTL)
@@ -208,8 +237,10 @@ class TrackingSource:
 
     def history(self, raw, cp, save, fields):
         if cp.get("historyComplete"):
+            limits.require_size(cp["history"], limits.MAX_SOURCE_BYTES, "source")
             return cp["history"], True
         if completeness(raw.get("changelog"), "histories"):
+            limits.require_size(raw["changelog"], limits.MAX_SOURCE_BYTES, "source")
             # The rich raw page is already durable. Analysis can be replayed for free,
             # so do not rewrite the complete run twice for each embedded source.
             cp.update(history=raw["changelog"], historyComplete=True)
@@ -217,6 +248,7 @@ class TrackingSource:
         version = (raw["key"], (raw.get("fields") or {}).get("updated"))
         cached = self.store.source(self.key("history", version))
         if cached:
+            limits.require_size(cached["data"], limits.MAX_SOURCE_BYTES, "source")
             self.metrics["cacheHits"] += 1
             self.source_times.append(cached["fetchedAt"])
             history = cached["data"]
@@ -238,10 +270,14 @@ class TrackingSource:
 
     def comments(self, raw, cp, save):
         pages = _canonical_pages(cp, "commentPages", "comments", "id", "commentsComplete")
+        limits.require_size(cp, limits.MAX_CHECKPOINT_BYTES, "checkpoint")
         if cp.get("commentsComplete"):
+            for comment in cp["comments"]:
+                limits.require_size(comment, limits.MAX_SOURCE_BYTES, "source")
             return cp["comments"], True
         embedded = (raw.get("fields") or {}).get("comment")
         if completeness(embedded, "comments"):
+            limits.require_size(embedded, limits.MAX_SOURCE_BYTES, "source")
             cp.update(comments=embedded["comments"], commentsComplete=True)
             cp.pop("commentPages", None)
             return embedded["comments"], True
@@ -251,6 +287,9 @@ class TrackingSource:
         cache_key = self.key("comments", version)
         cached = self.store.source(cache_key)
         if cached:
+            limits.require_size(cached["data"], limits.MAX_CHECKPOINT_BYTES, "checkpoint")
+            for comment in cached["data"]:
+                limits.require_size(comment, limits.MAX_SOURCE_BYTES, "source")
             self.metrics["cacheHits"] += 1
             self.source_times.append(cached["fetchedAt"])
             cp.update(comments=cached["data"], commentsComplete=True)
@@ -262,7 +301,7 @@ class TrackingSource:
         else:
             while True:
                 offset = sum(page["rowCount"] for page in pages)
-                page = self.read("/rest/api/2/issue/" + raw["key"] + "/comment", {"startAt": offset, "maxResults": 100})
+                page = self.read("/rest/api/2/issue/" + raw["key"] + "/comment", {"startAt": offset, "maxResults": 25})
                 rows, total = page.get("comments"), page.get("total")
                 if not isinstance(rows, list) or type(total) is not int or page.get("startAt", offset) != offset:
                     cp["commentsComplete"] = False
@@ -275,9 +314,14 @@ class TrackingSource:
                 if len(new_ids) != len(rows) or len(set(ids + new_ids)) != len(ids) + len(rows):
                     cp["commentsComplete"] = False
                     break
+                metadata = _page_metadata(page, "comments")
+                accepted_comments = cp.get("comments", []) if pages else []
+                proposed = {**cp, "comments": [*accepted_comments, *rows],
+                            "commentPages": [*pages, metadata], "commentsComplete": len(accepted_comments) + len(rows) == total}
+                limits.require_size(proposed, limits.MAX_CHECKPOINT_BYTES, "checkpoint")
                 if not pages:
                     cp["comments"] = []
-                pages.append(_page_metadata(page, "comments"))
+                pages.append(metadata)
                 cp["comments"].extend(rows)
                 cp["commentsComplete"] = len(cp["comments"]) == total
                 if not cp["commentsComplete"]:
@@ -292,19 +336,38 @@ class TrackingSource:
 
     def hydrate(self, rows, fields, checkpoints, save):
         """Revalidate revisions cheaply, then reuse rich raw sources across periods."""
-        result, missing = {}, []
-        cache_keys = {row["key"]: self.key("rawIssue", (row["key"], (row.get("fields") or {}).get("updated"))) for row in rows}
-        cached_sources = self.store.sources(list(cache_keys.values()))
-        for row in rows:
-            version = (row["key"], (row.get("fields") or {}).get("updated"))
-            key = self.key("rawIssue", version)
-            cached = cached_sources.get(key)
-            if cached and version[1]:
-                result[row["key"]] = cached["data"]
-                self.metrics["cacheHits"] += 1
-                self.source_times.append(cached["fetchedAt"])
-            else:
-                missing.append(row)
+        limits.require_count(len(rows), limits.MAX_CANDIDATES, "candidates")
+        result, missing, admitted = {}, [], set()
+        raw_bytes = 0
+
+        def admit(raw_rows):
+            nonlocal raw_bytes
+            for raw in raw_rows:
+                if raw["key"] in admitted:
+                    continue
+                size = limits.require_size(raw, limits.MAX_SOURCE_BYTES, "source")
+                limits.require_count(raw_bytes + size, limits.MAX_CHECKPOINT_BYTES, "hydration")
+                admitted.add(raw["key"])
+                raw_bytes += size
+
+        # A warm query must not reconstruct every cached rich source before its
+        # first admission check. Each batch has at most ten raw issue payloads.
+        for offset in range(0, len(rows), 10):
+            self.check()
+            batch = rows[offset:offset + 10]
+            cache_keys = {row["key"]: self.key("rawIssue", (row["key"], (row.get("fields") or {}).get("updated"))) for row in batch}
+            cached_sources = self.store.sources(list(cache_keys.values()))
+            for row in batch:
+                version = (row["key"], (row.get("fields") or {}).get("updated"))
+                cached = cached_sources.get(cache_keys[row["key"]])
+                if cached and version[1]:
+                    admit([cached["data"]])
+                    result[row["key"]] = cached["data"]
+                    self.metrics["cacheHits"] += 1
+                    self.source_times.append(cached["fetchedAt"])
+                    self.progress("hydration", len(result), len(rows))
+                else:
+                    missing.append(row)
         for offset in range(0, len(missing), 100):
             batch = missing[offset:offset + 100]
             keys = [row["key"] for row in batch]
@@ -312,8 +375,13 @@ class TrackingSource:
             label = "hydrate:" + ",".join(keys)
             batch_cp = checkpoints.setdefault(label, {})
             quoted = ["\"" + key.replace("\\", "\\\\").replace('"', '\\"') + "\"" for key in keys]
+
+            def save_hydration():
+                save()
+                self.progress("hydration", len(admitted), len(rows))
+
             fetched = self.search("key in (%s) ORDER BY key ASC" % ",".join(quoted), fields,
-                                  batch_cp, save, allow_cache=False)
+                                  batch_cp, save_hydration, allow_cache=False, admit_rows=admit)
             cache_records = []
             for raw in fetched:
                 revision = (raw.get("fields") or {}).get("updated")
@@ -323,6 +391,7 @@ class TrackingSource:
                 if revision:
                     cache_records.append((self.key("rawIssue", (raw["key"], revision)), raw, raw.get("_trackingFetchedAt") or time.time()))
             self.store.put_sources(cache_records, self.COOL_TTL)
+            self.progress("hydration", len(result), len(rows))
             if set(keys) - set(result):
                 raise IncompleteSource("검색된 티켓의 원본 또는 접근 권한을 확인할 수 없습니다.")
         return [result[row["key"]] for row in rows]

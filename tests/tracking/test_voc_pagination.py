@@ -94,13 +94,14 @@ def test_module_voc_has_no_global_candidate_or_hydration_limit(tmp_path, page_ca
     discovery = [params for params in searches if "project in" in params["jql"]]
     assert [params["startAt"] for params in discovery] == list(range(0, 290, page_cap))
     assert all("expand" not in params for params in discovery)
-    assert all(params["maxResults"] == 100 for params in searches)
+    assert all(params["maxResults"] == (25 if params.get("expand") or "comment" in params["fields"].split(",") else 100)
+               for params in searches)
     hydration = [params for params in searches if params["jql"].startswith("key in (")]
     batches = list(dict.fromkeys(params["jql"] for params in hydration))
     assert [len(re.findall(r'"(P-\d+)"', jql)) for jql in batches] == [100, 20]
     assert set().union(*(set(re.findall(r'"(P-\d+)"', jql)) for jql in batches)) == provider.eligible_keys
     assert [[params["startAt"] for params in hydration if params["jql"] == jql] for jql in batches] == [
-        list(range(0, 100, page_cap)), [0]]
+        list(range(0, 100, min(page_cap, 25))), [0]]
     assert run["metrics"]["restRequests"] == len(provider.calls) == 1 + len(discovery) + len(hydration)
 
     # A warm run must still revalidate all discovery pages, including the late VoC,

@@ -2,6 +2,33 @@ import { eventText } from './trackingModel.js';
 
 // bodyHtml is produced by the server's shared Jira renderer and sanitizer.
 let nextCommentId = 0;
+const MAX_BODY_BYTES = 64 * 1024;
+const PREVIEW_CHARS = 4096;
+
+function exceedsBodyBudget(value) {
+  if (typeof value !== 'string') return false;
+  if (value.length > MAX_BODY_BYTES) return true;
+  let bytes = 0;
+  // Stop counting at the limit; TextEncoder would allocate the entire huge body.
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes++;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length &&
+             value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+      bytes += 4; i++;
+    } else bytes += 3;
+    if (bytes > MAX_BODY_BYTES) return true;
+  }
+  return false;
+}
+
+export function commentPresentation(event) {
+  const limited = !!event.bodyPreview || [event.body, event.bodyHtml, event.bodyText].some(exceedsBodyBudget);
+  const text = eventText(event);
+  // A plain-text prefix is safe at any boundary; never slice trusted HTML markup.
+  return {limited, html: limited ? '' : event.bodyHtml || '', text: limited ? text.slice(0, PREVIEW_CHARS) : text};
+}
 
 export function commentLineLayout(rects, top, lineHeight) {
   const lines = [];
@@ -17,14 +44,17 @@ export function commentLineLayout(rects, top, lineHeight) {
 
 export default {
   name: 'TrackingComment',
-  props: {event: {type: Object, required: true}},
+  props: {event: {type: Object, required: true}, ticketButton: Boolean},
+  emits: ['ticket'],
   data() {
     return {expanded: false, foldable: false, previewHeight: 42,
       bodyId: `tr-comment-${++nextCommentId}`};
   },
   computed: {
-    bodyHtml() { return this.event.bodyHtml || ''; },
-    bodyText() { return eventText(this.event); },
+    presentation() { return commentPresentation(this.event); },
+    bodyHtml() { return this.presentation.html; },
+    bodyText() { return this.presentation.text; },
+    limited() { return this.presentation.limited; },
   },
   watch: {
     expanded() { this.$nextTick(() => this.updateFocusability()); },
@@ -52,13 +82,28 @@ export default {
       const rects = [];
       const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
       const range = document.createRange();
-      while (walker.nextNode()) {
-        if (!walker.currentNode.textContent.trim()) continue;
-        range.selectNodeContents(walker.currentNode);
-        rects.push(...[...range.getClientRects()].filter(r => r.width && r.height));
+      let visited = 0;
+      // Only the first three lines determine the fold. Bound both node walking
+      // and Range layout, even for a single enormous text node in an old run.
+      while (visited++ < 64 && rects.length < 32 && walker.nextNode()) {
+        const node = walker.currentNode;
+        const end = Math.min(node.textContent.length, 256);
+        if (!node.textContent.slice(0, end).trim()) continue;
+        range.setStart(node, 0);
+        range.setEnd(node, end);
+        const fragments = range.getClientRects();
+        for (let i = 0; i < fragments.length && rects.length < 32; i++) {
+          const rect = fragments[i];
+          if (rect.width && rect.height) rects.push(rect);
+        }
+        if (commentLineLayout(rects, 0, lineHeight).foldable) break;
       }
       // Preserve blank lines and large non-text content such as attached images.
-      for (const node of body.querySelectorAll('br, img')) {
+      const elements = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT);
+      visited = 0;
+      while (visited++ < 64 && rects.length < 32 && elements.nextNode()) {
+        const node = elements.currentNode;
+        if (node.tagName !== 'BR' && node.tagName !== 'IMG') continue;
         const rect = node.getBoundingClientRect();
         rects.push({top: rect.top, bottom: rect.bottom});
         if (node.tagName === 'IMG' && rect.height >= lineHeight * 3) {
@@ -97,7 +142,10 @@ export default {
         <div v-if="bodyHtml" ref="body" class="tr-comment-body tkt-desc" v-html="bodyHtml"></div>
         <div v-else ref="body" class="tr-comment-body tr-comment-plain">{{ bodyText }}</div>
       </div>
-      <button v-if="foldable" type="button" class="tr-comment-toggle"
+      <p v-if="limited" class="tr-muted">긴 댓글의 일부만 표시합니다. 전체 내용은 원본 티켓에서 확인할 수 있습니다.
+        <button v-if="ticketButton && event.issueKey" type="button" class="tr-comment-toggle" @click="$emit('ticket',event.issueKey)">원본 티켓에서 전체 댓글 보기</button>
+      </p>
+      <button v-if="foldable && !limited" type="button" class="tr-comment-toggle"
         :aria-expanded="expanded" :aria-controls="bodyId" @click="expanded = !expanded">
         {{ expanded ? '댓글 접기' : '댓글 펼치기' }}
         <span aria-hidden="true">{{ expanded ? '−' : '+' }}</span>

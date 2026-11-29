@@ -146,6 +146,8 @@ class _DelayedCommitSsoProvider(SsoSessionProvider):
         self._seq = itertools.count()
         self._broken = threading.Event()
         self._closed = threading.Event()
+        self._suspect = threading.Event()
+        self._settling_timer = None
         self._broken_reason = ""
         self._browser = SimpleNamespace(is_connected=lambda: True)
         self.started = threading.Event()

@@ -76,7 +76,7 @@ def test_options_bootstrap_missing_roster_names_once_and_do_not_rewrite_equal_ob
         m.store.insert(snapshot("Alice Example"), *m.authorize())
         reads, transactions = [], []
         recent = m.store.recent
-        m.store.recent = lambda *args: (reads.append(args), recent(*args))[1]
+        m.store.recent = lambda *args, **kwargs: (reads.append(args), recent(*args, **kwargs))[1]
         client.cache._conn.set_trace_callback(transactions.append)
         for _ in range(3):
             assert m.options()["people"][0]["name"] == "Alice Example"

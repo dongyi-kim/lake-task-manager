@@ -142,7 +142,7 @@ def test_audit_dialog_renders_frozen_counts_local_filters_and_legacy_state_witho
             page.route("**/*", respond)
             page.goto("http://tracking-collection.test/")
             assert page.title() == "Tracking 수집 진단"
-            page.get_by_role("button", name="수집 범위와 비용", exact=True).click()
+            page.get_by_role("button", name="이 결과의 수집 범위와 비용", exact=True).click()
             dialog = page.get_by_role("dialog", name="수집 범위와 비용")
             from playwright.sync_api import expect
             expect(dialog).to_be_visible()

@@ -12,6 +12,7 @@ from functools import partial
 import re
 import tempfile
 import threading
+from urllib.parse import parse_qs
 
 import anyio
 from starlette.responses import JSONResponse
@@ -21,6 +22,7 @@ from app.auth.base import UpstreamBusy
 
 _UPLOAD = re.compile(r"(?:/api/ticket/[^/]+/attachment|/api/confluence/pages/[^/]+/attachments)/?$")
 _CANCEL = re.compile(r"/api/tracking/runs/[^/]+/cancel/?$")
+_TRACKING_STATUS = re.compile(r"/api/tracking/runs/[^/]+/status/?$")
 _DIAGNOSTICS = re.compile(r"/api/app/diagnostics(?:/[A-Za-z0-9.-]+/download)?/?$")
 _LIGHTWEIGHT = {("GET", "/api/health/live"), ("POST", "/api/app/open"), ("POST", "/api/app/quit")}
 
@@ -78,7 +80,9 @@ class RequestAdmissionMiddleware:
         if (method, path.rstrip("/")) in _LIGHTWEIGHT:
             return await self.app(scope, receive, send)
         control = (method == "POST" and bool(_CANCEL.fullmatch(path))) or (
-            method == "GET" and bool(_DIAGNOSTICS.fullmatch(path)))
+            method == "GET" and (bool(_DIAGNOSTICS.fullmatch(path)) or bool(_TRACKING_STATUS.fullmatch(path))
+                or (path.rstrip('/') == '/api/tracking/runs' and
+                    parse_qs(scope.get('query_string', b'').decode('ascii', errors='ignore')).get('view') == ['status'])))
         upload = method == "POST" and bool(_UPLOAD.fullmatch(path))
         if not self._acquire(control, upload):
             return await self._reject(scope, receive, send, 429, "request_capacity",

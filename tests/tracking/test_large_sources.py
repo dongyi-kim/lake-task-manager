@@ -73,7 +73,7 @@ def test_large_page_payload_is_persisted_once_without_truncation(tmp_path, kind,
     assert all(kind not in page for page in checkpoint[pages_key])
     assert [page["rowCount"] for page in checkpoint[pages_key]] == [1, 1]
     assert [call["startAt"] for call in provider.calls] == [0, 1]
-    assert all(call["maxResults"] == 100 for call in provider.calls)
+    assert all(call["maxResults"] == 25 for call in provider.calls)
     assert saved
     # The complete raw cache also carries one copy and produces identical output.
     cached_checkpoint = {}
