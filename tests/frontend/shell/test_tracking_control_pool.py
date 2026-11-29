@@ -1,0 +1,163 @@
+"""Real same-origin HTTP/1.1 control capacity with slow business response bodies."""
+import json
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+import pytest
+
+from support.browser import launch_chromium
+from support.paths import STATIC_ROOT
+
+
+@pytest.fixture
+def tracking_http1_server():
+    condition, business_gate, requests = threading.Condition(), threading.Event(), []
+
+    class Handler(SimpleHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/control-pool-fixture":
+                body = b"<!doctype html><html><body>HTTP/1 API fixture</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif path.startswith("/api/"):
+                self.api_response()
+            else:
+                super().do_GET()
+
+        def do_POST(self):
+            self.api_response()
+
+        def api_response(self):
+            path = urlsplit(self.path).path
+            business = path.startswith("/api/test/slow-")
+            kind = "business" if business else "stream" if path == "/api/mytasks/stream" else "bounded" if "/bound-" in path else (
+                "cancel" if self.command == "POST" else "status" if path.endswith("/status") else "history")
+            gate = business_gate if business else threading.Event()
+            body = json.dumps({"kind": kind, "ok": True}).encode()
+            with condition:
+                requests.append({"target": self.path, "kind": kind, "method": self.command,
+                                 "version": self.request_version, "gate": gate})
+                condition.notify_all()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                # Headers arrive, but the connection remains occupied until its
+                # JSON body completes. A fetch-header-only permit is insufficient.
+                self.wfile.write(body[:1])
+                self.wfile.flush()
+                gate.wait(15)
+                self.wfile.write(body[1:])
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128
+        daemon_threads = True
+
+    server = Server(("127.0.0.1", 0), partial(Handler, directory=str(STATIC_ROOT)))
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+
+    def received(kind, expected=None):
+        with condition:
+            if expected is not None:
+                assert condition.wait_for(lambda: sum(item["kind"] == kind for item in requests) >= expected, 5), (
+                    f"Expected {expected} {kind} requests, received {requests}")
+            return [item for item in requests if item["kind"] == kind]
+
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", received, business_gate
+    finally:
+        business_gate.set()
+        with condition:
+            for item in requests:
+                item["gate"].set()
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
+def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tracking_http1_server):
+    origin, received, business_gate = tracking_http1_server
+    pw = pytest.importorskip("playwright.sync_api")
+    with pw.sync_playwright() as driver:
+        browser = launch_chromium(driver)
+        try:
+            page = browser.new_page()
+            page.goto(origin + "/control-pool-fixture")
+            page.evaluate("""async () => {
+              window.api = (await import('/lib/api.js')).api;
+              window.businessDone = 0;
+              window.business = [
+                ...Array.from({length:6},(_,i)=>api.raw('/api/test/slow-read-'+i)),
+                ...Array.from({length:2},(_,i)=>api.raw('/api/test/slow-write-'+i,{method:'POST',mutation:true}))
+              ].map(request=>request.finally(()=>businessDone++));
+            }""")
+            # Six reads and two writes are pending, but at most four response
+            # bodies may occupy business connections to this HTTP/1.1 origin.
+            assert len(received("business", 4)) == 4
+            page.evaluate("""() => {
+              window.streamController=new AbortController();
+              window.streamDone=null;
+              window.streamRequest=api.myTasksStream({},()=>{},streamController.signal).then(
+                ()=>streamDone='done',error=>streamDone=error.name);
+              window.controlDone=[];
+              window.controlRequests=[
+                api.raw('/api/tracking/runs/r/status'),
+                api.raw('/api/tracking/runs/r/cancel?view=status',{method:'POST',mutation:true}),
+                api.raw('/api/tracking/runs?view=status')
+              ].map(request=>request.then(value=>controlDone.push(value.kind)));
+            }""")
+            status, cancel = received("status", 1)[0], received("cancel", 1)[0]
+            assert not received("history")
+            assert not received("stream"), 'NDJSON shares business network admission'
+            assert len(received("business")) == 4
+            assert status["version"] == cancel["version"] == "HTTP/1.1"
+            status["gate"].set()
+            history = received("history", 1)[0]
+            cancel["gate"].set()
+            history["gate"].set()
+            page.wait_for_function("controlDone.length===3")
+            assert page.evaluate("businessDone") == 0
+            page.evaluate("streamController.abort()")
+            page.wait_for_function("streamDone==='AbortError'")
+            assert not received("stream")
+
+            # Control admission remains two active plus eight waiting. The
+            # eleventh request is refused before any HTTP request reaches here.
+            page.evaluate("""() => {
+              window.boundDone=[];
+              window.boundRequests=Array.from({length:11},(_,i)=>
+                api.raw('/api/tracking/runs/bound-'+i+'/status').then(
+                  ()=>boundDone.push({ok:true}),
+                  error=>boundDone.push({code:error.code,executed:error.executed})));
+            }""")
+            page.wait_for_function("boundDone.length===1")
+            assert page.evaluate("boundDone") == [{"code": "browser_capacity", "executed": False}]
+            assert len(received("bounded", 2)) == 2
+            for index in range(10):
+                received("bounded", index + 1)[index]["gate"].set()
+            page.wait_for_function("boundDone.length===11")
+            assert len(received("bounded")) == 10
+            assert len(received("business")) == 4
+            assert page.evaluate("businessDone") == 0
+            business_gate.set()
+            page.wait_for_function("businessDone===8")
+            business_requests = received("business", 8)
+            assert sum(item["method"] == "GET" for item in business_requests) == 6
+            assert sum(item["method"] == "POST" for item in business_requests) == 2
+        finally:
+            browser.close()

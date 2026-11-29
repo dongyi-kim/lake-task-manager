@@ -65,8 +65,9 @@ def test_busy_resume_preserves_checkpoint_without_loading_its_full_graph(tmp_pat
     provider.entered.clear()
     live = engine.create(REQUEST)
     assert provider.entered.wait(5)
-    reads = []
+    reads, statuses = [], []
     original_read = engine.store.read
+    original_status = engine.store.status
 
     def record_read(run_id, *, checkpoint_fields=None):
         if run_id == paused["id"]:
@@ -74,10 +75,14 @@ def test_busy_resume_preserves_checkpoint_without_loading_its_full_graph(tmp_pat
         return original_read(run_id, checkpoint_fields=checkpoint_fields)
 
     monkeypatch.setattr(engine.store, "read", record_read)
+    def record_status(run_id):
+        statuses.append(run_id)
+        return original_status(run_id)
+    monkeypatch.setattr(engine.store, "status", record_status)
     try:
         with pytest.raises(UpstreamBusy):
             engine.resume(paused["id"], background=False)
-        assert reads and None not in reads
+        assert paused["id"] in statuses and reads == []
         assert original_read(paused["id"]) == before
     finally:
         provider.release.set()
@@ -160,19 +165,22 @@ def test_resume_does_not_restart_run_that_completed_after_status_probe(tmp_path,
     engine = manager(tmp_path, provider)
     complete = engine.create(REQUEST, background=False)
     calls = len(provider.calls)
-    original_owned = engine._owned
+    original_owned_status = engine._owned_status
+    probes = []
 
-    def stale_status(run_id, *, checkpoint_fields=None):
-        snapshot, cp = original_owned(run_id, checkpoint_fields=checkpoint_fields)
-        if checkpoint_fields == ():
+    def stale_status(run_id):
+        snapshot = original_owned_status(run_id)
+        probes.append(run_id)
+        if len(probes) == 1:
             snapshot["status"] = "running"
-        return snapshot, cp
+        return snapshot
 
-    monkeypatch.setattr(engine, "_owned", stale_status)
+    monkeypatch.setattr(engine, "_owned_status", stale_status)
     resumed = engine.resume(complete["id"], background=False)
     assert resumed["status"] == "complete"
     assert resumed["metrics"]["retries"] == complete["metrics"]["retries"]
     assert len(provider.calls) == calls
+    assert len(probes) >= 2
     assert engine.workers == engine.controls == {}
 
 
@@ -193,7 +201,7 @@ def test_memory_pressure_rejects_new_runs_and_resume_before_checkpoint_mutation(
     with pytest.raises(ResourceBusy):
         engine.resume(paused["id"])
     assert engine.store.read(paused["id"]) == before
-    assert len(engine.list()) == 1
+    assert len(engine.list(lightweight=True)) == 1
     assert len(provider.calls) == calls
     assert engine.workers == engine.controls == {}
 
@@ -211,22 +219,32 @@ def test_memory_pressure_pauses_between_comment_pages_and_resume_keeps_completed
         offsets = []
 
         def get_json(self, path, params=None):
-            nonlocal busy
             result = super().get_json(path, params)
             if path.endswith("/comment"):
                 offset = params["startAt"]
                 self.offsets.append(offset)
                 result.update(total=2, startAt=offset)
                 result["comments"][0]["id"] = str(offset + 1)
-                if offset == 0:
-                    busy = True
             return result
 
     provider = PagedProvider()
     engine = manager(tmp_path, provider)
-    paused = engine.create(REQUEST, background=False)
+    save = engine.store.save
+    pressured = False
+
+    def save_then_pressure(run_id, snapshot, checkpoint):
+        nonlocal busy, pressured
+        save(run_id, snapshot, checkpoint)
+        if not pressured and len(checkpoint.get("sources", {}).get("P-1", {}).get("commentPages", [])) == 1:
+            # Pressure begins between accepted pages, after the first checkpoint
+            # is durable, rather than before its admission can finish.
+            pressured, busy = True, True
+
+    monkeypatch.setattr(engine.store, "save", save_then_pressure)
+    paused = engine.create(REQUEST, background=False, lightweight=True)
     assert paused["status"] == "paused" and paused["coverage"]["complete"] is False
-    assert paused["errors"][0]["reason"] == "ResourceBusy"
+    assert paused["errors"][0]["source"] == "capacity"
+    assert paused["errors"][0]["reason"] == "CollectionPressure"
     _, _, _, checkpoint = engine.store.read(paused["id"])
     comments = checkpoint["sources"]["P-1"]
     assert [row["id"] for row in comments["comments"]] == ["1"]

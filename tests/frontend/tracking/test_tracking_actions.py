@@ -34,8 +34,12 @@ def test_collection_reopening_and_ai_use_saved_evidence_without_display_fetches(
     Object.assign(vm,{optionsLoaded:true,options:{people:[{id:'a',name:'a'},{id:'b',name:'b'}],modules:[],aiEnabled:true},startDate:'2026-11-01',endDate:'2026-11-02',people:['a'],modules:['M']});
     await vm.collect();
     assert.equal(calls.length,1);
-    assert.equal(calls[0][0],'/api/tracking/runs');
+    assert.equal(calls[0][0],'/api/tracking/runs?view=status');
     assert.deepEqual(JSON.parse(calls[0][1].body),source.request);
+    assert.equal(vm.run,null);assert.equal(vm.collectionState.id,source.id);
+    assert.equal(vm.collectionState.events,undefined); // collection responses retain no heavy evidence
+    await vm.loadResult();
+    assert.equal(calls[1][0],'/api/tracking/runs/r1');
     assert.equal(vm.provisional,true); assert.equal(vm.summaryLabel(0),'미확인');
     assert.equal(vm.canResume,true);assert.equal(vm.selectedId,'');
     assert.equal(vm.targetIssues.length,1);assert.equal(vm.historyConfirmed,0);
@@ -44,17 +48,17 @@ def test_collection_reopening_and_ai_use_saved_evidence_without_display_fetches(
     assert.equal(vm.summaryLabel(0),'미확인');
     assert.equal(vm.ticketLabel('L-1'),'Work (L-1)');
     assert.equal(vm.evidenceLabel('ev1'),'Work (L-1)');
-    vm.run.status='cancelled';assert.equal(vm.canResume,false);vm.run.status='partial';
+    vm.collectionState.status='cancelled';assert.equal(vm.canResume,false);vm.collectionState.status='partial';
     vm.closed={w:true}; vm.query='work'; vm.highlightKind='task';vm.highlightValue='L-1';
     assert.equal(vm.rows.length,1); // display folding stays as chosen
     assert.equal(vm.feedEvents.length,1); // activity feed must be independent of tree folding
     vm.matchedOnly=true;assert.equal(vm.rows.length,3); // WBS → unassigned Epic → matching ticket
     assert.equal(vm.rows[1].epicUnassigned,true);
     assert.deepEqual(vm.rows.filter(row=>row.key).map(row=>row.key),['L-1']);
-    assert.equal(calls.length,1); // all display actions are local
+    assert.equal(calls.length,2); // all display actions are local
     vm.selectEvent(source.events[0]);assert.equal(vm.selectedId,'t');assert.equal(vm.selectedEventId,'ev1');
     let firstResolve;
-    api.raw=(path)=>path.endsWith('/first') ? new Promise(resolve=>firstResolve=resolve) : Promise.resolve({...source,id:'second'});
+    api.raw=(path)=>path.includes('/first/') ? new Promise(resolve=>firstResolve=resolve) : Promise.resolve({...source,id:'second'});
     const first=vm.openRun('first'); await vm.openRun('second'); firstResolve({...source,id:'first'});await first;
     assert.equal(vm.run.id,'second');assert.equal(vm.pending,false);
     api.raw=async(path)=>{calls.push([path]);return {items:[{text:'Evidence',evidenceIds:['ev1']}],usage:{totalTokens:18}}};

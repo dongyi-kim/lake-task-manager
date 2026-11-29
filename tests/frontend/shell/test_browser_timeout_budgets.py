@@ -37,18 +37,29 @@ SCENARIOS = {
       };
       const active = Array.from({length: 6}, (_, index) => api.raw('/held/' + index));
       await turn();
-      assert.equal(fetched.length, 6);
+      assert.equal(fetched.length, 4);
+      const notStarted = api.raw('/not-started-write', {method: 'POST', mutation: true});
+      const notStartedTimeout = timers.at(-1);
+      const notUncertain = assert.rejects(notStarted, error => error.reason === 'request_timeout'
+        && error.executed === false && !error.uncertain);
+      await turn();
+      notStartedTimeout.callback();
+      await notUncertain;
+      assert(!fetched.includes('/not-started-write'), 'network admission precedes mutation dispatch');
       const queued = api.raw('/queued');
       const queuedTimeout = timers.at(-1);
       const refused = assert.rejects(queued, error => error.reason === 'request_timeout'
         && error.executed === false && error.retryable === true && !error.uncertain);
       await turn();
-      assert.equal(fetched.length, 6, 'queued requests have a deadline before network dispatch');
+      assert.equal(fetched.length, 4, 'queued requests have a deadline before network dispatch');
       assert.equal(queuedTimeout.milliseconds, 240000);
       queuedTimeout.callback();
       await refused;
       assert(!fetched.includes('/queued'));
-      gates.forEach(gate => gate.resolve(json({ok: true})));
+      for(let index=0;index<6;index++) {
+        await turn();
+        gates[index].resolve(json({ok: true}));
+      }
       await Promise.all(active);
       await turn();
 

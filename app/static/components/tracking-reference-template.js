@@ -24,13 +24,27 @@ export default `
   <p v-if="validation" class="rf-alert" role="alert">{{ validation }}</p>
   <p v-if="optionsError" class="rf-alert" role="alert">{{ optionsError }} <button @click="initialize">다시 연결</button></p>
   <p v-if="error" class="rf-alert" role="alert">{{ error }} <button @click="initialize">최근 실행 확인</button></p>
-  <template v-if="run">
-    <div class="rf-run-status" :class="{'is-partial':provisional}" aria-live="polite"><span class="rf-status-dot"></span><strong>{{ runLabel }}</strong><span>{{ dateLabel(run.request?.startDate) }} — {{ dateLabel(run.request?.endDate) }}</span><span>{{ observationLabel }}</span>
-      <span v-if="provisional">확인된 활동만 표시 · 잠정 집계</span><span v-if="changedRequest" class="rf-draft">조건 변경됨 · 조회 시 적용</span>
-      <button v-if="canResume" @click="runAction('resume')" :disabled="pending">이어서 수집</button><button v-if="['queued','running'].includes(run.status)" @click="runAction('cancel')" :disabled="pending">수집 취소</button>
-      <button class="rf-audit-button" @click="showOverlay('audit')">수집 범위와 비용</button>
+  <section v-if="collectionRun" class="rf-collection" aria-label="수집 진행 상태" :class="{'is-paused':canResume,'is-active':progressView.active}">
+    <div class="rf-collection-line">
+      <span class="rf-collection-stage" role="status"><strong>{{ progressView.label }}</strong><span v-if="progressView.count">{{ progressView.count }}</span></span>
+      <span class="rf-collection-period">{{ dateLabel(collectionRun.request?.startDate) }} — {{ dateLabel(collectionRun.request?.endDate) }}</span>
+      <span v-if="progressView.active">경과 {{ progressView.elapsed }}</span><span v-if="progressView.active && progressView.restRequests !== null">REST {{ progressView.restRequests }}회</span>
+      <span v-if="progressView.active && progressView.currentIssue" class="rf-collection-ticket">{{ progressView.currentIssue }}</span>
+      <div class="rf-collection-actions">
+        <button v-if="canResume" @click="runAction('resume')" :disabled="pending">{{ actionPending === 'resume' ? '재개 요청 중…' : '이어서 수집' }}</button><button v-if="progressView.active" @click="runAction('cancel')" :disabled="pending">{{ actionPending === 'cancel' ? '취소 요청 중…' : '수집 취소' }}</button>
+        <button v-if="!progressView.active || collectionRun.resultRevision" @click="loadResult()" :disabled="pending || resultPending">{{ resultPending ? '결과 여는 중…' : progressView.active ? '확보한 결과 열기' : '저장 결과 열기' }}</button>
+      </div>
     </div>
-    <div v-if="pollError" class="rf-alert" role="alert">{{ pollError }} 저장된 결과는 유지됩니다. <button @click="openRun(run.id,false)">상태 다시 확인</button></div>
+    <progress v-if="progressView.active" class="rf-collection-progress" :value="progressView.determinate ? progressView.processed : undefined" :max="progressView.total || 1" :aria-label="progressView.label+' · '+(progressView.count || '전체 수 확인 중')"></progress>
+    <p v-if="progressView.message" class="rf-collection-note">{{ progressView.message }}</p>
+    <p v-if="collectionError" class="rf-collection-note">{{ collectionError }}</p>
+  </section>
+  <div v-if="pollError" class="rf-alert" role="alert">{{ pollError }} 상태 연결이 끊겨도 서버 수집은 계속될 수 있습니다. <button @click="refreshCollection" :disabled="pending">상태 다시 확인</button></div>
+  <template v-if="run">
+    <div class="rf-run-status" :class="{'is-partial':provisional}"><span class="rf-status-dot"></span><strong>{{ previousResult ? '화면: 이전 조회 결과' : '화면: 저장 결과' }}</strong><span>{{ dateLabel(run.request?.startDate) }} — {{ dateLabel(run.request?.endDate) }}</span><span>{{ observationLabel }}</span>
+      <span v-if="provisional">확인된 활동만 표시 · 잠정 집계</span><span v-if="changedRequest" class="rf-draft">조건 변경됨 · 조회 시 적용</span>
+      <button class="rf-audit-button" @click="showOverlay('audit')">이 결과의 수집 범위와 비용</button>
+    </div>
     <div class="rf-workspace" :class="{'has-detail':reportEvidenceOpen,'is-leaf':reportEvidenceOpen && summaryDisabled}" :style="{'--tracking-nav-width':hierarchyWidth+'px'}">
       <TrackingReferenceNav id="tracking-hierarchy" :rows="navigationRows" :all-rows="allRows" :active-id="reportEvidenceOpen && summaryDisabled ? selectedId : scopeId" :detail-id="reportEvidenceOpen ? selectedId : ''" :closed="scopeClosed" :pins="pins" :width="hierarchyWidth" :collapsed="treeCollapsed" :reveal-matches="matchedOnly && !!(query || highlight)" :total="rootWorkCount" :scope-label="scopeLabel" @scope="selectScope" @fold="foldScope" @collapse="setTreeCollapsed" @pin="togglePin" @inspect="inspectReference" />
       <TrackingSplitter v-if="!treeCollapsed" :width="hierarchyWidth" :default-width="referenceNavWidth" :minimum-width="220" :maximum-width="440" @resize="hierarchyWidth = $event" />
@@ -40,7 +54,7 @@ export default `
       <TrackingReferenceDetail ref="referenceDetail" v-if="reportEvidenceOpen" :row="selected" :run="displayRun" :events="allSelectedEvents" :match-keys="[...matchKeys]" :has-match="!!(query || highlight)" :selected-event-id="selectedEventId" :leaf="summaryDisabled" @close="closeReferenceDetail" @scope="selectScope" @ticket="openTicket" @focus="focusEvidence" />
     </div>
   </template>
-  <div v-else class="rf-start"><TrackingReferenceIcon name="layers" :size="30" /><h2>{{ pending ? '저장된 실행을 여는 중…' : '기간의 변화를 한눈에' }}</h2><p>기간과 대상을 선택하면 완료된 업무, 변경 사항과 댓글을 업무 계층으로 정리합니다.</p><p class="rf-muted">검색·강조·보기 전환은 저장된 결과에서 동작합니다.</p></div>
+  <div v-else class="rf-start"><TrackingReferenceIcon name="layers" :size="30" /><h2>{{ pending || resultPending ? '조회 결과를 여는 중…' : progressView.active ? '기간의 활동을 수집하고 있습니다' : collectionRun ? '확보한 결과를 열 수 있습니다' : '기간의 변화를 한눈에' }}</h2><p>{{ progressView.active ? '수집을 마치면 결과를 표시합니다. 다른 화면을 사용해도 수집은 계속됩니다.' : '기간과 대상을 선택하면 완료된 업무, 변경 사항과 댓글을 업무 계층으로 정리합니다.' }}</p><p class="rf-muted">검색·강조·보기 전환은 저장된 결과에서 동작합니다.</p></div>
   <dialog ref="overlayDialog" class="rf-dialog" aria-labelledby="tracking-dialog-title" @close="overlayClosed" @click="dialogBackdrop">
     <header><div><small>{{ overlay === 'ai' ? '전체 조회 범위' : 'TRACKING' }}</small><h2 id="tracking-dialog-title">{{ overlayTitle }}</h2></div><button class="rf-dialog-close" @click="closeOverlay" aria-label="닫기">×</button></header>
     <div class="rf-dialog-body">

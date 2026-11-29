@@ -10,6 +10,8 @@ Date-only activity collection for configured people and modules. Uses the same J
 | `scope.py` | Conservative module membership, including parent inheritance |
 | `diagnostics.py` | Persisted unique total/VOC counts through collection stages, using existing sources only |
 | `storage.py` | Durable run checkpoints and separately expiring raw sources in SQLite |
+| `progress.py` | Small live stage/count projections, stored separately from report evidence |
+| `limits.py` | Payload/candidate admission before accumulating or serializing large runs |
 | `summary.py` | Optional synthesis from collected evidence only, citation checks and usage |
 
 Routes: `app/routes/tracking.py`. UI: `tracking-view.js`, `trackingModel.js`, `tracking.css`.
@@ -20,3 +22,26 @@ Hierarchy roots are **WBS Task** (`kind: wbs`), followed by Epic, Task and Subta
 Do not turn incomplete evidence into zero activity or skip failed query groups. Do not infer historical people from current assignees, or completion from current status alone. Additional field changes are observations from already-required histories, not another collection pass. Keep raw cache independent of report period and tree decomposition. Never trust stale display identity for authorization.
 
 `coverage.funnel` records discovery, module filtering, hydration, analysis and published target counts with the collection-time VOC component name. Unknown or unrecorded counts are not zero; stage completion means processing finished, not that all source history is complete. Context ancestors are excluded from published targets. The audit dialog separates these frozen counts from current display classification, navigation matches and scoped event counts. An in-scope ticket updated within the query window remains a collected target even when its creation/completion was earlier or no displayable event is available.
+
+## Long-range collection and progress
+
+`GET /api/tracking/runs/{id}/status` reads bounded metadata only. List/create/resume/cancel accept
+`view=status` for the same compact contract; their default full-result contract remains available.
+Progress uses the current stage's actual `processed`/`total`, with unknown totals represented by null.
+It is not an estimate of overall completion or WBS progress. The UI polls this state separately from
+its displayed report, loads partial evidence only on request, and loads a completed report once.
+
+Source responses are capped at 16 MiB, serialized checkpoints at 128 MiB, full report/list responses
+at 16 MiB and discovered candidates at 20,000. Metadata search pages remain 100; rich search and comment
+pages use 25 to reduce transient allocation. This can require more Jira requests for rich sources.
+Warm-cache reads obey the same limits. Sources are rejected intact, never truncated into successful
+evidence. A limit/pressure pause retains the last durable checkpoint and releases collection admission.
+Temporary local pressure can resume after recovery; intrinsically oversized queries need narrower scope.
+The native provider still materializes one Jira response before the source byte check.
+
+Cancellation signals the worker before waiting on checkpoint writes. Status/cancel have reserved
+server and browser request capacity. Startup, recent history and control reads avoid loading large
+saved evidence; oversized legacy reports remain stored with an explicit paused status.
+Only one expensive report projection is admitted at a time. Large comment display uses an explicit
+plain preview and original-ticket action; raw bodies stay intact. Detail evidence is paged 50 at a time,
+with full counts and selected-event navigation preserved.

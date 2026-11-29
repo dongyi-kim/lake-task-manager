@@ -47,8 +47,10 @@ def test_month_run_preserves_giant_comments_across_restart_polling_and_warm_cach
         for index, event in enumerate(comments):
             assert event["commentId"] == str(index + 1)
             assert_complete_body(event["body"], index)
-            assert_complete_body(event["bodyHtml"], index)
-            assert event["bodyHtml"].endswith(f"끝-{index}-UNIQUE-COMMENT-TAIL</p>")
+            assert event["bodyPreview"] is True
+            assert event["bodyLength"] == len(bodies[index])
+            assert len(event["bodyHtml"]) < 8192
+            assert "UNIQUE-COMMENT-TAIL" not in event["bodyHtml"]
 
     provider = LargeCommentsProvider()
     initial = manager(tmp_path, provider)
@@ -74,7 +76,7 @@ def test_month_run_preserves_giant_comments_across_restart_polling_and_warm_cach
     assert_result(resumed, 2)
     comment_calls = [(path, params) for path, params in provider.calls if path.endswith("/comment")]
     assert [params["startAt"] for _, params in comment_calls] == [0, 1, 1]
-    assert all(params["maxResults"] == 100 for _, params in comment_calls)
+    assert all(params["maxResults"] == 25 for _, params in comment_calls)
     completed_source = restarted.store.read(paused["id"])[3]["sources"]["P-1"]
     assert len(completed_source["comments"]) == 2
     for index, comment in enumerate(completed_source["comments"]):

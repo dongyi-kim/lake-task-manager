@@ -1,5 +1,6 @@
 """Tracking routes reuse one manager and enforce ownership on every stored read."""
 import anyio
+from functools import partial
 from fastapi import APIRouter, Body, HTTPException
 
 from app.tracking.manager import TrackingManager
@@ -9,6 +10,7 @@ def build_tracking_router(*, get_client, manager=None):
     router = APIRouter()
     manager = manager or TrackingManager(get_client())
     cancel_limiter = anyio.CapacityLimiter(2)
+    status_limiter = anyio.CapacityLimiter(2)
 
     def call(fn, *args, **kwargs):
         try:
@@ -25,26 +27,34 @@ def build_tracking_router(*, get_client, manager=None):
         return call(manager.options)
 
     @router.get("/api/tracking/runs")
-    def runs():
-        return {"runs": call(manager.list)}
+    async def runs(view: str = "full"):
+        if view == "status":
+            result = await anyio.to_thread.run_sync(partial(call, manager.list, lightweight=True), limiter=status_limiter)
+        else:
+            result = await anyio.to_thread.run_sync(call, manager.list)
+        return {"runs": result}
 
     @router.post("/api/tracking/runs", status_code=202)
-    def create(body: dict = Body(default={})):
-        return call(manager.create, body)
+    def create(body: dict = Body(default={}), view: str = "full"):
+        return call(manager.create, body, lightweight=view == "status")
+
+    @router.get("/api/tracking/runs/{run_id}/status")
+    async def status(run_id: str):
+        return await anyio.to_thread.run_sync(call, manager.status, run_id, limiter=status_limiter)
 
     @router.get("/api/tracking/runs/{run_id}")
     def get(run_id: str):
         return call(manager.get, run_id)
 
     @router.post("/api/tracking/runs/{run_id}/resume", status_code=202)
-    def resume(run_id: str):
-        return call(manager.resume, run_id)
+    def resume(run_id: str, view: str = "full"):
+        return call(manager.resume, run_id, lightweight=view == "status")
 
     @router.post("/api/tracking/runs/{run_id}/cancel")
-    async def cancel(run_id: str):
+    async def cancel(run_id: str, view: str = "full"):
         # Data handlers may occupy the default AnyIO pool. Cancellation retains
         # two dedicated workers and never performs disk/ownership work on the loop.
-        return await anyio.to_thread.run_sync(call, manager.cancel, run_id, limiter=cancel_limiter)
+        return await anyio.to_thread.run_sync(partial(call, manager.cancel, run_id, lightweight=view == "status"), limiter=cancel_limiter)
 
     @router.post("/api/tracking/runs/{run_id}/summary")
     def summary(run_id: str):

@@ -6,6 +6,7 @@ import { projectTrackingHierarchy } from './trackingHierarchyModel.js';
 import { buildTrackingOverview, trackingRowSummary } from './trackingOverviewModel.js';
 import { buildTrackingScope } from './trackingScopeModel.js';
 import { buildTrackingCollectionAudit } from './trackingCollectionModel.js';
+import { trackingProgress, trackingRunMetadata } from './trackingProgressModel.js';
 import TrackingSplitter from './tracking-splitter.js';
 
 import TrackingBriefing from './tracking-briefing.js';
@@ -24,7 +25,7 @@ export default {
   components: { TrackingBriefing, TrackingReferenceNav, TrackingReferenceDetail, TrackingReferenceIcon, TrackingSplitter },
   data() {
     return { ...dateRange(), options:{people:[],modules:[]}, optionsLoaded:false, optionsError:'', people:[],modules:[],personNames:{},
-      run:null,recent:[],recentId:'',pending:false,error:'',pollError:'',query:'',highlightKind:'person',highlightValue:'',
+      run:null,collectionState:null,recent:[],recentId:'',pending:false,resultPending:false,actionPending:'',error:'',pollError:'',query:'',highlightKind:'person',highlightValue:'',
       matchedOnly:false,mode:'report',closed:{},selectedId:'',selectedEventId:'',picker:'',pickerQuery:'',reportEvidenceOpen:false,
       ai:null,aiPending:false,aiError:'',active:true,scopeId:'',scopeClosed:{},evidenceSource:'row',hierarchyWidth:referenceNavWidth(),referenceNavWidth:referenceNavWidth(),reportScopeParentId:'',
       treeCollapsed:readPreference('ltm.tracking.treeCollapsed',false) === true,
@@ -32,16 +33,23 @@ export default {
       overlay:'',reportCopyText:'',copyState:'' };
   },
   computed: {
+    collectionRun() { return this.collectionState || this.run; },
+    progressView() { return trackingProgress(this.collectionRun); },
+    collectionError() {
+      const error = this.collectionRun?.errors?.at(-1);
+      return typeof error === 'string' ? error : error?.message || '';
+    },
+    previousResult() { return !!this.run && !!this.collectionRun && this.run.id !== this.collectionRun.id; },
     allSelectedEvents() {
       return (this.run?.events || []).filter(event => !this.selectedId || this.selected?.keys.has(event.issueKey));
     },
     observationLabel() {
       const times = (this.run?.issues || []).map(issue => Date.parse(issue.fetchedAt)).filter(Number.isFinite);
-      return times.length ? this.timestamp(new Date(Math.max(...times)).toISOString())+' 관측' : '관측 시각 미확인';
+      return times.length ? this.timestamp(new Date(times.reduce((latest,time) => Math.max(latest,time),0)).toISOString())+' 관측' : '관측 시각 미확인';
     },
     overlayTitle() { return {history:'이전 조회',copy:'보고서 복사',ai:'AI 업무 요약',audit:'수집 범위와 비용'}[this.overlay] || 'Tracking'; },
     today: () => kstToday(),
-    busy() { return this.pending || running(this.run); },
+    busy() { return this.pending || running(this.collectionRun); },
     validation() { return dateError(this.startDate,this.endDate); },
     highlight() { return this.highlightValue ? {kind:this.highlightKind,value:this.highlightValue} : null; },
     displayRun() { return projectTrackingHierarchy(projectTrackingVoc(this.run,{vocComponent:this.options.vocComponent})); },
@@ -139,8 +147,9 @@ export default {
     targetIssues() { return (this.run?.issues || []).filter(issue => issue.contextOnly !== true); },
     historyConfirmed() { return this.targetIssues.filter(issue => issue.coverage?.historyComplete === true).length; },
     metrics() { return this.run?.metrics || {}; },
-    runLabel() { return RUN_LABELS[this.run?.status] || '수집 전'; },
-    canResume() { return ['partial','paused'].includes(this.run?.status); },
+    runLabel() { return RUN_LABELS[this.collectionRun?.status] || '수집 전'; },
+    canResume() { return ['partial','paused'].includes(this.collectionRun?.status)
+      && !(this.collectionRun?.errors || []).some(error => error.reason === 'TrackingLimitReached'); },
     changedRequest() {
       if (!this.run?.request) return false;
       const r = this.run.request, same = (a,b) => JSON.stringify([...(a || [])].sort()) === JSON.stringify([...(b || [])].sort());
@@ -161,14 +170,14 @@ export default {
     this._authRecovered = () => {
       if (!this.active) { this._authDirty = true; return; }
       if (!this.optionsLoaded || this.optionsError) this.initialize();
-      else if (this.pollError && this.run) this.openRun(this.run.id,false);
+      else if (this.pollError && this.collectionRun) this.refreshCollection();
     };
     this._cacheUpdated = event => {
       const {path,value} = event.detail || {};
       if (!value || value.error || value.partial) return;
       if (path === '/api/tracking/options') this.applyOptions(value);
-      else if (path === basePath) this.recent = value.runs || this.recent;
-      else if (path === basePath+'/'+encodeURIComponent(this.run?.id || '') && !running(this.run)) this.adoptRun(value);
+      else if (path === basePath+'?view=status') this.recent = (value.runs || []).map(trackingRunMetadata);
+      else if (path === basePath+'/'+encodeURIComponent(this.run?.id || '') && !running(this.collectionRun) && this.collectionRun?.id === this.run?.id) this.adoptRun(value);
     };
     window.addEventListener('auth-ok',this._authRecovered);
     window.addEventListener('api-cache-updated',this._cacheUpdated);
@@ -179,9 +188,9 @@ export default {
     if (this._authDirty) { this._authDirty = false; this._authRecovered(); }
     this.schedulePoll();
   },
-  deactivated() { this.active = false; clearTimeout(this._pollTimer); this.closeOverlay(); },
+  deactivated() { this.active = false; this.stopPoll(); this.closeOverlay(); },
   unmounted() {
-    this.active = false; this._epoch++; clearTimeout(this._pollTimer);
+    this.active = false; this._epoch++; this.stopPoll(); this._resultController?.abort();
     window.removeEventListener('auth-ok',this._authRecovered);
     window.removeEventListener('api-cache-updated',this._cacheUpdated);
     window.removeEventListener('resize',this._referenceResize);
@@ -266,7 +275,7 @@ export default {
       const first = !this.optionsLoaded;
       this.options = value || {people:[],modules:[]}; this.optionsLoaded = true; this.optionsError = '';
       const defaults = this.options.defaults;
-      if (first && !this.run && defaults) {
+      if (first && !this.collectionRun && defaults) {
         this.startDate = defaults.startDate || this.startDate; this.endDate = defaults.endDate || this.endDate;
         this.people = defaults.people || []; this.modules = defaults.modules || [];
       }
@@ -274,15 +283,19 @@ export default {
     async initialize() {
       const cached = api.cached('/api/tracking/options');
       if (cached) this.applyOptions(cached);
-      const recent = api.cached(basePath);
-      if (recent?.runs) this.recent = recent.runs;
-      const results = await Promise.allSettled([api.readCached('/api/tracking/options'),api.readCached(basePath)]);
+      const historyPath = basePath+'?view=status', recent = api.cached(historyPath);
+      if (recent?.runs) this.recent = recent.runs.map(trackingRunMetadata);
+      const results = await Promise.allSettled([api.readCached('/api/tracking/options'),api.readCached(historyPath)]);
       if (results[0].status === 'fulfilled') {
         this.applyOptions(results[0].value);
       } else this.optionsError = results[0].reason?.message || '대상 목록을 불러오지 못했습니다.';
       if (results[1].status === 'fulfilled') {
-        this.recent = results[1].value?.runs || [];
-        if (!this.run && !this.pending && this.recent.length) this.openRun(this.recent[0].id);
+        this.recent = (results[1].value?.runs || []).map(trackingRunMetadata);
+        if (!this.collectionRun && !this.pending && this.recent.length) {
+          const latest = this.recent[0];
+          if (latest.status !== 'complete') this.adoptStatus(latest);
+          else this.openRun(latest.id);
+        }
       } else this.error = results[1].reason?.message || '저장된 실행을 불러오지 못했습니다.';
     },
     preset(name) { Object.assign(this,dateRange(name)); },
@@ -293,7 +306,7 @@ export default {
       const first = (kind === 'people' ? this.peopleOptions : this.options[kind] || []).find(option => option.id === ids[0]);
       return (first?.name || ids[0]) + (ids.length > 1 ? ' 외 '+(ids.length-1)+(kind === 'people' ? '명' : '개') : '');
     },
-    adoptRun(run, restore = false) {
+    adoptRun(run, restore = false, updateStatus = true) {
       if (!run?.id) throw new Error('수집 실행 응답을 확인할 수 없습니다. 최근 실행에서 다시 여세요.');
       const names = {...this.personNames};
       const remember = (id,name,overwrite = false) => {
@@ -304,8 +317,8 @@ export default {
       for (const issue of run.issues || []) remember(issue.assignee?.id || issue.assigneeId,issue.assignee?.name || issue.assigneeName,true);
       for (const event of run.events || []) remember(event.actorId,event.actorName);
       this.personNames = names;
-      const changed = this.run?.id !== run.id; this.run = run; this.recentId = run.id; this.pollError = '';
-      this.recent = [run,...this.recent.filter(item => item.id !== run.id)].slice(0,20);
+      const changed = this.run?.id !== run.id; this.run = run; this.recentId = run.id;
+      if (updateStatus) this.adoptStatus(run);
       if (changed) {
         this.closed = {}; this.scopeId = ''; this.scopeClosed = {}; this.reportScopeParentId = ''; this.reportEvidenceOpen = false;
         this.selectedId = ''; this.selectedEventId = ''; this.ai = run.aiSummary || null; this.aiError = '';
@@ -314,47 +327,112 @@ export default {
       if (restore && run.request) { this.startDate = run.request.startDate; this.endDate = run.request.endDate; this.people = [...(run.request.people || [])]; this.modules = [...(run.request.modules || [])]; }
       this.schedulePoll();
     },
+    adoptStatus(value) {
+      const state = trackingRunMetadata(value);
+      if (!state) throw new Error('수집 실행 응답을 확인할 수 없습니다. 최근 실행에서 다시 여세요.');
+      this.collectionState = state; this.recentId = state.id; this.pollError = '';
+      this.recent = [state,...this.recent.filter(item => item.id !== state.id)].slice(0,20);
+      this.schedulePoll();
+    },
+    stopPoll() {
+      clearTimeout(this._pollTimer);
+      this._pollController?.abort();
+    },
     schedulePoll() {
       clearTimeout(this._pollTimer);
-      if (!this.active || !running(this.run) || this.pollError) return;
-      const id = this.run.id, epoch = this._epoch;
-      this._pollTimer = setTimeout(async () => {
-        try { const run = await api.raw(basePath+'/'+encodeURIComponent(id)); if (this._epoch === epoch && this.run?.id === id) this.adoptRun(run); }
-        catch (error) { if (this._epoch === epoch) this.pollError = error.message || '수집 상태를 확인하지 못했습니다.'; }
-      },1200);
+      if (!this.active || !running(this.collectionRun) || this.pollError || this._pollController) return;
+      this._pollTimer = setTimeout(() => this.pollStatus(),1500);
+    },
+    async pollStatus() {
+      if (!this.active || !this.collectionRun?.id || this._pollController) return;
+      clearTimeout(this._pollTimer);
+      const id = this.collectionRun.id, epoch = this._epoch, controller = new AbortController();
+      this._pollController = controller;
+      try {
+        const state = await api.raw(basePath+'/'+encodeURIComponent(id)+'/status',{signal:controller.signal});
+        if (controller.signal.aborted || epoch !== this._epoch || this.collectionRun?.id !== id) return;
+        this.adoptStatus(state);
+        // Full evidence is read once after completion. Pauses and partial results
+        // stay lightweight until the user explicitly opens the saved evidence.
+        if (state.status === 'complete' && this._finalLoadedId !== id) await this.loadResult(id,epoch);
+      } catch (error) {
+        if (!controller.signal.aborted && epoch === this._epoch && this.collectionRun?.id === id)
+          this.pollError = error.message || '수집 상태를 확인하지 못했습니다.';
+      } finally {
+        if (this._pollController === controller) this._pollController = null;
+        if (epoch === this._epoch) this.schedulePoll();
+      }
+    },
+    async refreshCollection() {
+      this.pollError = '';
+      await this.pollStatus();
+    },
+    async loadResult(id = this.collectionRun?.id, epoch = this._epoch, restore = false) {
+      if (!id) return;
+      if (this._resultController) {
+        // A superseded request must release its response before the next full
+        // result can be read. Repeated clicks for the same request share it.
+        if (this._resultEpoch === epoch) return this._resultFlight;
+        try { await this._resultFlight; } catch (_) {}
+        if (epoch !== this._epoch || this.collectionRun?.id !== id) return;
+        return this.loadResult(id,epoch,restore);
+      }
+      const controller = new AbortController(); this._resultController = controller; this.resultPending = true;
+      this._resultEpoch = epoch;
+      this._resultFlight = api.raw(basePath+'/'+encodeURIComponent(id),{signal:controller.signal});
+      try {
+        const run = await this._resultFlight;
+        if (controller.signal.aborted || epoch !== this._epoch || this.collectionRun?.id !== id) return;
+        this.adoptRun(run,restore,false);
+        if (run.status === 'complete') this._finalLoadedId = id;
+      } catch (error) {
+        if (!controller.signal.aborted && epoch === this._epoch) this.error = error.message || '저장된 결과를 열지 못했습니다.';
+      } finally {
+        if (this._resultController === controller) { this._resultController = null; this._resultFlight = null; this.resultPending = false; }
+      }
     },
     async openRun(id,restore = true) {
       if (!id) return;
-      const epoch = ++this._epoch; clearTimeout(this._pollTimer); this.pending = true; this.error = ''; this.aiPending = false;
-      const path = basePath+'/'+encodeURIComponent(id), cached = api.cached(path);
-      if (cached && !running(cached)) this.adoptRun(cached,restore);
+      const epoch = ++this._epoch; this.stopPoll(); this._resultController?.abort(); this.pending = true; this.error = ''; this.aiPending = false;
       try {
-        // Reopening a stored result never starts historical collection. Running/retry reads stay live.
-        const run = await (restore && !running(cached) ? api.readCached(path) : api.raw(path));
-        if (epoch === this._epoch) this.adoptRun(run,restore);
+        const state = await api.raw(basePath+'/'+encodeURIComponent(id)+'/status');
+        if (epoch !== this._epoch) return;
+        this.adoptStatus(state);
+        if (restore && state.request) {
+          this.startDate = state.request.startDate; this.endDate = state.request.endDate;
+          this.people = [...(state.request.people || [])]; this.modules = [...(state.request.modules || [])];
+        }
+        // Opening history is read-only. A collecting run never pulls a growing
+        // report automatically; a saved run is an explicit result read.
+        if (!running(state)) await this.loadResult(id,epoch,restore);
       }
       catch (error) { if (epoch === this._epoch) this.error = error.message || '실행을 열지 못했습니다.'; }
       finally { if (epoch === this._epoch) this.pending = false; }
     },
     async collect() {
       if (this.validation || this.busy || !this.optionsLoaded) return;
-      const epoch = ++this._epoch; this.pending = true; this.error = ''; this.picker = ''; this.aiPending = false; clearTimeout(this._pollTimer);
+      const epoch = ++this._epoch; this.stopPoll(); this._resultController?.abort(); this.pending = true; this.error = ''; this.picker = ''; this.aiPending = false;
       try {
-        const run = await api.raw(basePath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({startDate:this.startDate,endDate:this.endDate,people:this.people,modules:this.modules})});
-        if (epoch === this._epoch) this.adoptRun(run);
+        const state = await api.raw(basePath+'?view=status',{method:'POST',mutation:true,headers:{'Content-Type':'application/json'},body:JSON.stringify({startDate:this.startDate,endDate:this.endDate,people:this.people,modules:this.modules})});
+        if (epoch === this._epoch) {
+          this.adoptStatus(state);
+          if (state.status === 'complete') await this.loadResult(state.id,epoch);
+        }
       } catch (error) { if (epoch === this._epoch) this.error = (error.message || '수집을 시작하지 못했습니다.') + (error.uncertain ? ' 최근 실행을 확인한 뒤 다시 시도하세요.' : ''); }
       finally { if (epoch === this._epoch) this.pending = false; }
     },
     async runAction(action) {
-      if (this.pending || !this.run) return;
-      const id = this.run.id, epoch = ++this._epoch; this.pending = true; this.error = ''; clearTimeout(this._pollTimer);
+      if (this.pending || !this.collectionRun) return;
+      const id = this.collectionRun.id, epoch = ++this._epoch; this.stopPoll(); this._resultController?.abort(); this.pending = true; this.actionPending = action; this.error = '';
       try {
-        const run = await api.raw(basePath+'/'+encodeURIComponent(id)+'/'+action,{method:'POST'});
-        this.cacheStoredRun(run);
-        if (epoch === this._epoch) this.adoptRun(run);
+        const state = await api.raw(basePath+'/'+encodeURIComponent(id)+'/'+action+'?view=status',{method:'POST',mutation:true});
+        if (epoch === this._epoch) {
+          this.adoptStatus(state);
+          if (state.status === 'complete' && this._finalLoadedId !== id) await this.loadResult(id,epoch);
+        }
       }
       catch (error) { if (epoch === this._epoch) { this.error = error.message || '실행 상태를 변경하지 못했습니다.'; this.schedulePoll(); } }
-      finally { if (epoch === this._epoch) this.pending = false; }
+      finally { if (epoch === this._epoch) { this.pending = false; this.actionPending = ''; } }
     },
     fold(row) { this.closed = {...this.closed,[row.id]:!this.closed[row.id]}; },
     foldScope(row) { this.scopeClosed = {...this.scopeClosed,[row.id]:!this.scopeClosed[row.id]}; },
@@ -392,9 +470,9 @@ export default {
     cacheStoredRun(run) {
       if (!run?.id) return;
       api.replaceCached(basePath+'/'+encodeURIComponent(run.id), run);
-      const list = api.cached(basePath);
-      if (list?.runs) api.replaceCached(basePath, { ...list,
-        runs: [run, ...list.runs.filter(item => item.id !== run.id)].slice(0,20) });
+      const historyPath = basePath+'?view=status', list = api.cached(historyPath);
+      if (list?.runs) api.replaceCached(historyPath, { ...list,
+        runs: [trackingRunMetadata(run), ...list.runs.filter(item => item.id !== run.id)].slice(0,20) });
     },
     async summarize() {
       if (!this.run || this.aiPending || !this.options.aiEnabled) return;

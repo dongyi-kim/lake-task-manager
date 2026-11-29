@@ -14,6 +14,12 @@ const TIMELINE_TIMEOUT_MS = 240 * 1000;
 const readPool = new RequestPool(6, 32);
 const writePool = new RequestPool(2, 0);
 const controlPool = new RequestPool(2, 8);
+// A 401 owner keeps its lane permit while awaiting recovery. The probe must
+// therefore have its own bounded lane, independent of those waiting owners.
+const authProbePool = new RequestPool(1, 8);
+// HTTP/1 browsers have six connections per origin. Reserve two for controls,
+// across both ordinary reads/writes and NDJSON response bodies.
+const businessNetworkPool = new RequestPool(4, 32);
 
 const authRecovery = createAuthRecovery({
   probe: () => req("/api/auth/probe?recover=1", { method: "POST", timeoutMs: 45 * 1000 }),
@@ -21,6 +27,13 @@ const authRecovery = createAuthRecovery({
   recovered: () => window.dispatchEvent(new CustomEvent("auth-ok")),
 });
 const authControlPath = path => /^\/api\/(?:auth\/|login(?:[/?]|$)|status(?:[/?]|$))/.test(path);
+const trackingControlPath = (path, method) => {
+  const [pathname, query = ''] = String(path).split('?',2);
+  if (method === 'GET') return /^\/api\/tracking\/runs\/[^/]+\/status\/?$/.test(pathname)
+    || (pathname.replace(/\/$/,'') === '/api/tracking/runs' && new URLSearchParams(query).get('view') === 'status');
+  return method === 'POST' && /^\/api\/tracking\/runs\/[^/]+\/cancel\/?$/.test(pathname)
+    && new URLSearchParams(query).get('view') === 'status';
+};
 
 function authError(body, recovery) {
   const error = new Error(recovery?.ok
@@ -99,10 +112,13 @@ async function req(path, opts) {
   o.signal = ctl.signal;
   const read = !mutation && /^(GET|HEAD)$/.test(String(o.method || 'GET').toUpperCase());
   const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
-  let r, release, started = false;
+  let r, release, releaseNetwork, started = false;
   try {
-    const control = authControlPath(path) || /^\/api\/(?:health|app\/diagnostics|app\/quit)(?:[/?]|$)/.test(path);
-    release = await (control ? controlPool : read ? readPool : writePool).acquire(ctl.signal);
+    const probe = /^\/api\/auth\/probe\/?(?:\?|$)/.test(path);
+    const control = authControlPath(path) || /^\/api\/(?:health|app\/diagnostics|app\/quit)(?:[/?]|$)/.test(path)
+      || trackingControlPath(path, String(o.method || 'GET').toUpperCase());
+    release = await (probe ? authProbePool : control ? controlPool : read ? readPool : writePool).acquire(ctl.signal);
+    if (!control) releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
     for (let attempt = 0; ; attempt++) {
       ctl.signal.throwIfAborted();
       // Auth recovery owns its abort classification (in particular a rejected write).
@@ -168,6 +184,7 @@ async function req(path, opts) {
     if (mutation && e && !e.status && !e.authRejected) e.uncertain = started;
     throw e;
   } finally {
+    releaseNetwork?.();
     release?.();
     clearTimeout(timer);
     if (callerSignal) callerSignal.removeEventListener("abort", abortFromCaller);
@@ -178,7 +195,7 @@ async function req(path, opts) {
  *  leaf resets it, while a filter change aborts immediately through the caller's signal. */
 async function streamNdjson(path, onEvent, signal) {
   const ctl = new AbortController();
-  let timedOut = false, timer = null;
+  let timedOut = false, timer = null, releaseNetwork;
   const abortFromCaller = () => ctl.abort();
   if (signal) {
     if (signal.aborted) ctl.abort();
@@ -190,6 +207,8 @@ async function streamNdjson(path, onEvent, signal) {
   };
   arm();
   try {
+    releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
+    ctl.signal.throwIfAborted();
     const generation = authRecovery.generation;
     const response = await fetchWithAuth(path, {
       signal: ctl.signal, headers: { Accept: "application/x-ndjson" }, cache: "no-store",
@@ -240,6 +259,7 @@ async function streamNdjson(path, onEvent, signal) {
     if (timedOut) throw new Error("요청 시간이 초과되었습니다. 앱은 계속 실행 중이며 잠시 후 다시 시도할 수 있습니다.");
     throw error;
   } finally {
+    releaseNetwork?.();
     clearTimeout(timer);
     if (signal) signal.removeEventListener("abort", abortFromCaller);
   }

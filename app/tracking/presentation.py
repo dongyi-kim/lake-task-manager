@@ -121,6 +121,12 @@ def present_comments(snapshot, client, checkpoint=None):
         source = source_comments.get(identity) or {}
         # The raw checkpoint belongs to this run; do not substitute a newer comment.
         rich = source.get("renderedBody") if source.get("body") == body else None
+        if len(body) > 65536 or (rich and len(str(rich)) > 65536):
+            # Preserve raw evidence but do not parse/sanitize a multi-megabyte
+            # rich document merely to display a folded comment in the report.
+            event.update(bodyHtml=text_to_html(body[:4096]), bodyText=body[:4096],
+                         bodyPreview=True, bodyLength=len(body))
+            continue
         cache_key = (*identity, body, str(rich or ""))
         if cache_key not in rendered:
             html = _comment_html(body, rich, fmt, cached_name)
