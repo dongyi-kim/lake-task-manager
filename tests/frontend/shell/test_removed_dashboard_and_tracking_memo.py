@@ -54,18 +54,38 @@ def test_tracking_resume_and_summary_do_not_reopen_the_prior_terminal_memo():
       for(const [key,fn] of Object.entries(View.computed))Object.defineProperty(vm,key,{get:()=>fn.call(vm)});
       vm.$nextTick=()=>{};vm._epoch=0;vm.active=false;vm.options.aiEnabled=true;
       let server={id:'saved',status:'partial',request:{people:[],modules:[]},issues:[],tree:[],events:[]};
+      const reads=[];
+      const metadata=()=>({id:server.id,status:server.status,request:server.request});
       globalThis.fetch=async(path,opts={})=>{
-        if(path.endsWith('/resume'))server={...server,status:'running'};
-        if(path.endsWith('/summary')){
+        const url=new URL(path,'http://local'),method=opts.method||'GET';
+        if(url.pathname.endsWith('/resume')){
+          assert.equal(method,'POST');assert.equal(url.searchParams.get('view'),'status');
+          server={...server,status:'running'};return new Response(JSON.stringify(metadata()));
+        }
+        if(url.pathname.endsWith('/summary')){
+          assert.equal(method,'POST');
           const summary={items:[{text:'Saved summary'}],usage:{totalTokens:3}};
           server={...server,aiSummary:summary};return new Response(JSON.stringify(summary));
         }
+        assert.equal(method,'GET');reads.push(url.pathname);
+        if(url.pathname.endsWith('/status'))return new Response(JSON.stringify(metadata()));
+        assert.equal(url.pathname,'/api/tracking/runs/saved');
         return new Response(JSON.stringify(server));
       };
       await api.readCached('/api/tracking/runs/saved');
-      vm.adoptRun(structuredClone(server));await vm.runAction('resume');
-      await vm.openRun('saved');assert.equal(vm.run.status,'running');
-      server={...server,status:'completed'};vm.run=structuredClone(server);
+      vm.adoptRun(structuredClone(server));const prior=vm.run;
+      await vm.runAction('resume');
+      assert.equal(vm.collectionRun.status,'running');assert.equal(vm.run,prior);
+      await vm.openRun('saved');
+      assert.equal(vm.collectionRun.status,'running');assert.equal(vm.run,prior);
+      assert.equal(api.cached('/api/tracking/runs/saved').status,'partial');
+      assert.deepEqual(reads,['/api/tracking/runs/saved','/api/tracking/runs/saved/status']);
+      // A collecting status does not replace the report with stale memo data.
+      // Once complete, an explicit open checks status and reads fresh evidence.
+      server={...server,status:'complete'};await vm.openRun('saved');
+      assert.equal(vm.run.status,'complete');assert.notEqual(vm.run,prior);
       await vm.summarize();vm.run=null;vm.ai=null;
+      assert.equal(api.cached('/api/tracking/runs/saved').aiSummary.items[0].text,'Saved summary');
       await vm.openRun('saved');assert.equal(vm.run.aiSummary.items[0].text,'Saved summary');
+      assert.deepEqual(reads.slice(-2),['/api/tracking/runs/saved/status','/api/tracking/runs/saved']);
     ''')

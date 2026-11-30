@@ -12,9 +12,25 @@ from app.local_mcp.transport_host import TransportHost
 
 
 async def session_tasks(runtime):
+    host = runtime.transport_host
+    generation = host._worker.current
+    server = runtime.server
+    # _loop is a strict heartbeat/admission projection, not ownership of the
+    # running SDK loop. A delayed heartbeat must not prevent inspecting cleanup.
+    assert generation is not None, host.health_snapshot()
+    loop = generation.loop
+    assert loop is not None and loop.is_running(), host.health_snapshot()
+    assert generation.thread.is_alive() and not generation.finished.done(), host.health_snapshot()
     async def inspect():
-        return len(runtime.server.session_manager._task_group._tasks)
-    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(inspect(), runtime.transport_host._loop))
+        assert host._worker.current is generation and runtime.server is server
+        return len(server.session_manager._task_group._tasks)
+    inspection = inspect()
+    try:
+        future = asyncio.run_coroutine_threadsafe(inspection, loop)
+    except RuntimeError:
+        inspection.close()
+        raise
+    return await asyncio.wait_for(asyncio.wrap_future(future), 2)
 
 
 def test_blocked_sdk_catalog_does_not_block_ui_or_queue_cancelled_requests(build_env):
@@ -178,6 +194,10 @@ def test_closed_socket_during_response_does_not_leak_sdk_session(build_env):
     env = build_env()
     async def scenario():
         async with env.app.router.lifespan_context(env.app):
+            generation = env.runtime.transport_host._worker.current
+            socket_closed = asyncio.Event()
+            body_sent = False
+            sent = []
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
             scope = {"type": "http", "method": "POST", "path": "/mcp", "root_path": "", "query_string": b"",
                      "scheme": "http", "server": ("127.0.0.1", 4457), "client": ("127.0.0.1", 1234),
@@ -186,13 +206,36 @@ def test_closed_socket_during_response_does_not_leak_sdk_session(build_env):
                                  (b"authorization", ("Bearer " + env.runtime.credentials.token()).encode()),
                                  (b"mcp-protocol-version", b"2025-06-18")]}
             async def receive():
-                return {"type": "http.request", "body": body, "more_body": False}
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                await socket_closed.wait()
+                return {"type": "http.disconnect"}
             async def send(message):
+                sent.append(message["type"])
+                socket_closed.set()
                 raise BrokenPipeError("client left")
             await env.app(scope, receive, send)
+            assert body_sent and sent
             for _ in range(100):
                 if await session_tasks(env.runtime) == 0:
                     break
                 await asyncio.sleep(.01)
+            assert await session_tasks(env.runtime) == 0
+            assert env.runtime.transport_host._worker.current is generation
+            # An empty task set alone must never make a dead/replaced runtime
+            # look healthy: the same SDK owner must serve another real request.
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=env.app),
+                    base_url="http://127.0.0.1:4457", headers={
+                    "Authorization": "Bearer " + env.runtime.credentials.token(),
+                    "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"}) as http:
+                response = await asyncio.wait_for(http.post("/mcp", json={
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 5)
+                assert response.status_code == 200
+                result = response.json()
+                assert result["id"] == 2 and "error" not in result
+                assert isinstance(result["result"]["tools"], list)
+            assert env.runtime.transport_host._worker.current is generation
             assert await session_tasks(env.runtime) == 0
     asyncio.run(scenario())

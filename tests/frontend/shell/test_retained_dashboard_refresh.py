@@ -54,11 +54,19 @@ def test_dashboard_refresh_retains_rows_and_reads_each_person_once():
       api.vitDetail=async()=>{throw new Error('network lost')};await vit.loadDetail({key:'DL-1'});
       assert.equal(vit.detail['DL-1'].tree[0].key,'old');assert.equal(vit.detailOpen['DL-1'],true);
       const tracking=vmOf(Tracking);tracking._epoch=0;tracking.active=false;
-      const run={id:'saved',status:'completed',request:{people:[],modules:[]},issues:[],tree:[],events:[]};
-      api.cached=path=>path.endsWith('/saved')?run:undefined;
-      let checked=0;api.readCached=async()=>{checked++;return run};
-      api.raw=async()=>{throw new Error('new collection or raw fetch forbidden')};
-      await tracking.openRun('saved');assert.equal(tracking.run.id,'saved');assert.equal(checked,1);
+      const run={id:'saved',status:'complete',request:{people:[],modules:[]},issues:[],tree:[],events:[]};
+      const stale={...run,status:'partial'};
+      api.cached=path=>path.endsWith('/saved')?stale:undefined;
+      api.readCached=async()=>{throw new Error('unchecked terminal memo must not replace a live status check')};
+      const checked=[];api.raw=async(path,opts={})=>{
+        assert.equal(opts.method||'GET','GET','opening history never starts collection');
+        checked.push(path);
+        if(path==='/api/tracking/runs/saved/status')return {id:run.id,status:run.status,request:run.request};
+        assert.equal(path,'/api/tracking/runs/saved');return run;
+      };
+      await tracking.openRun('saved');assert.equal(tracking.run.id,'saved');
+      assert.equal(tracking.run.status,'complete');assert.equal(tracking.collectionRun.status,'complete');
+      assert.deepEqual(checked,['/api/tracking/runs/saved/status','/api/tracking/runs/saved']);
     '''.replace("STATIC", json.dumps((REPO_ROOT / "app/static").as_uri()))
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
