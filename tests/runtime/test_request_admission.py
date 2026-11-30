@@ -142,12 +142,13 @@ def test_upload_has_its_own_single_slot_and_cannot_bypass_json_limit():
     asyncio.run(scenario())
 
 
-def test_tracking_cancel_uses_reserved_workers_when_default_pool_is_full():
+@pytest.mark.parametrize("view,lightweight", [("", False), ("?view=status", True)], ids=["full", "status"])
+def test_tracking_cancel_uses_reserved_workers_when_default_pool_is_full(view, lightweight):
     from app.routes.tracking import build_tracking_router
 
     class Manager:
-        def cancel(self, run_id):
-            return {"id": run_id, "thread": threading.current_thread().name}
+        def cancel(self, run_id, *, lightweight=False):
+            return {"id": run_id, "thread": threading.current_thread().name, "lightweight": lightweight}
 
     async def scenario():
         app = FastAPI()
@@ -160,9 +161,10 @@ def test_tracking_cancel_uses_reserved_workers_when_default_pool_is_full():
         try:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 with anyio.fail_after(2):
-                    response = await client.post("/api/tracking/runs/run-1/cancel")
+                    response = await client.post("/api/tracking/runs/run-1/cancel" + view)
                 assert response.status_code == 200
                 assert response.json()["id"] == "run-1"
+                assert response.json()["lightweight"] is lightweight
                 assert response.json()["thread"] != threading.current_thread().name
         finally:
             for borrower in borrowers:
