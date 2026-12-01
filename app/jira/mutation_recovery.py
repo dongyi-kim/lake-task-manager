@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app.auth.base import (MutationOutcomeUnknown, MutationPreflightUnavailable, RequestCancelled, SessionExpired, UpstreamBusy,
-                           UpstreamUnavailable, write_upstream)
+                           UpstreamUnavailable, UpstreamResponseTooLarge, write_upstream)
 
 
 _MUTATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
@@ -320,6 +320,11 @@ class MutationReceiptStore:
                     "Jira가 요청을 받았는지 확인할 수 없습니다. 입력은 보존되며 재시도 시 중복 여부를 먼저 확인합니다.",
                     upstream_failed=not isinstance(exc, UpstreamBusy),
                 ) from exc
+            except (MemoryError, UpstreamResponseTooLarge) as exc:
+                # Jira may already have committed before copying/decoding its
+                # response exhausted local memory. Never authorize a blind replay.
+                raise MutationOutcomeUnknown(mutation_id,
+                    "응답 처리 중 메모리 보호가 작동했습니다. 같은 요청 ID로 반영 여부를 확인합니다.") from exc
             except (TimeoutError, ConnectionError) as exc:
                 # Provider boundaries should normalize these, but a browser/socket can still
                 # surface a raw transport exception. It has the same uncertain-commit semantics.

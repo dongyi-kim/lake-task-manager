@@ -169,6 +169,14 @@ class UpstreamUnavailable(RuntimeError):
     """
 
 
+class UpstreamResponseTooLarge(RuntimeError):
+    """The source body cannot be decoded safely; no auth or outage inference."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        super().__init__("Jira 응답 크기가 안전한 처리 한도를 초과했습니다. 조회 범위나 페이지 크기를 줄여 주세요.")
+
+
 class MutationPreflightUnavailable(UpstreamUnavailable):
     """A required read failed while the caller can prove no write has been attempted.
 

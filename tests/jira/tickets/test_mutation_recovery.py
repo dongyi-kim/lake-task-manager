@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.auth.base import MutationOutcomeUnknown, SessionExpired, UpstreamUnavailable
+from app.auth.base import MutationOutcomeUnknown, SessionExpired, UpstreamUnavailable, UpstreamResponseTooLarge
 from app.auth.sso_session import SsoSessionProvider
 from app.infra.cache import Cache
 from app.jira.jira_client import JiraClient
@@ -100,6 +100,45 @@ def test_comment_response_loss_recovers_same_comment_without_second_post():
     assert recovered["id"] == replayed["id"] == "c-1"
     assert provider.posts == 1
     assert provider.gets == 1                 # third call is a durable success-receipt hit
+
+
+@pytest.mark.parametrize("failure", [MemoryError("allocation failed"), UpstreamResponseTooLarge(32)])
+def test_response_memory_failure_preserves_receipt_and_never_reposts(failure):
+    provider = _CommentProvider()
+    original = provider.post_json
+    def post(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        except UpstreamUnavailable:
+            raise failure
+    provider.post_json = post
+    client = _client(provider)
+    mutation_id = "ltm-comment:memory-11111111"
+    with pytest.raises(MutationOutcomeUnknown) as caught:
+        client.add_comment("DL-1", "memory draft", mutation_id=mutation_id)
+    assert not caught.value.upstream_failed
+    assert client.add_comment("DL-1", "memory draft", mutation_id=mutation_id)["id"] == "c-1"
+    assert client.add_comment("DL-1", "memory draft", mutation_id=mutation_id)["id"] == "c-1"
+    assert provider.posts == 1
+    assert provider.gets == 1                 # third call is a durable success-receipt hit
+
+
+def test_legacy_field_save_uses_reserved_priority_before_metadata_and_write():
+    from app.auth.base import PRIO_WRITE, upstream_priority
+    from app.services.ticket_commands import TicketCommands
+    from app.services.ticket_models import FieldsBody
+    calls = []
+    def capture(name, value):
+        calls.append((name, upstream_priority()))
+        return value
+    client = SimpleNamespace(
+        get_issue_light=lambda *a, **kw: capture('item', {"fields": {"status": {"statusCategory": {"key": "indeterminate"}}}}),
+        editmeta=lambda *a, **kw: capture('metadata', {"summary": {}}),
+        update_fields=lambda *a, **kw: capture('write', {"ok": True}))
+    # UI title/description saves may omit clientMutationId. They still need the
+    # interactive read lane before PUT, even if history occupies every read slot.
+    assert TicketCommands(lambda: client, None).update_fields('DL-1', FieldsBody(summary='fresh title')) == {"ok": True}
+    assert calls == [('item', PRIO_WRITE), ('metadata', PRIO_WRITE), ('write', PRIO_WRITE)]
 
 
 def test_proven_absent_comment_is_written_once_on_retry():
