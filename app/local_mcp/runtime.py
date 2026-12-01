@@ -76,6 +76,7 @@ class LocalMcpRuntime:
         self._work_lane = ToolLane(8)
         self._write_lane = ToolLane(2)
         self._control_lane = ToolLane(2)
+        self._write_tools = set()
         self.started = False
         self.skill_catalog = SkillCatalog(include_research=include_research_skills)
         self.enable_skills_extension = enable_skills_extension
@@ -152,6 +153,7 @@ class LocalMcpRuntime:
         )
         self.profiles = build_profiles(self)
         self.transport_host = TransportHost([http for _server, http in self.profiles.values()],
+            write_tools=lambda: self._write_tools,
             factory=self._rebuild_transport_apps,
             quiescent=lambda: self._work_lane.quiescent and self._write_lane.quiescent and self._control_lane.quiescent)
 
@@ -220,11 +222,11 @@ class LocalMcpRuntime:
                              for name, label in PROFILE_LABELS.items()]}
 
     def _error(self, exc):
-        if isinstance(exc, RequestCancelled):
-            return {"code": "request_cancelled", "status": 499, "message": "요청이 취소되었습니다.",
         if isinstance(exc, UpstreamResponseTooLarge):
             from app.auth.response_body import error_payload
             return error_payload(exc)
+        if isinstance(exc, RequestCancelled):
+            return {"code": "request_cancelled", "status": 499, "message": "요청이 취소되었습니다.",
                     "retryable": False, "needLogin": False}
         if isinstance(exc, response_budget.ResponseTooLarge):
             return response_budget.error_payload(exc)
@@ -424,6 +426,8 @@ class LocalMcpRuntime:
         return result
 
     def register(self, fn, *, read_only, output_type=None):
+        if not read_only:
+            self._write_tools.add(fn.__name__)
         contract = schema_for(fn.__name__, output_type, read_only)
         lane = self._control_lane if fn.__name__ in AUTH_TOOLS | HEALTH_TOOLS or fn.__name__ == "get_content_guide" else (
             self._work_lane if read_only else self._write_lane)
@@ -527,7 +531,11 @@ class LocalMcpRuntime:
             path = "/mcp" + ("/" + name if name != "all" else "")
             def current_endpoint(profile=name):
                 return LocalGuard(self.profiles[profile][1], credentials=self.credentials, port=self.port)
-            app.router.routes.append(Route(path, self.transport_host.wrap(current_endpoint, dynamic=True),
+            # Reject invalid local credentials/origins before buffering bodies or
+            # waiting for memory. Recheck inside dispatch after any queue delay.
+            guarded = LocalGuard(self.transport_host.wrap(current_endpoint, dynamic=True),
+                                 credentials=self.credentials, port=self.port)
+            app.router.routes.append(Route(path, guarded,
                                            methods=["GET", "POST", "DELETE", "OPTIONS"]))
         previous_lifespan = app.router.lifespan_context
 

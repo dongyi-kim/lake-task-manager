@@ -137,25 +137,28 @@ def test_default_transport_queues_flood_before_body_parsing_and_cancels_waiters(
                     return {"type": "http.request", "body": b"", "more_body": False}
                 async def send(message):
                     messages.append(message)
-                await host.wrap(handler)({"type": "http"}, receive, send)
+                await host.wrap(handler)({"type": "http", "method": "POST"}, receive, send)
                 return messages
             running = [asyncio.create_task(request()) for _ in range(116)]
             try:
                 async def await_queued():
-                    while len(received) != 16 or host._queue.waiting != 100:
+                    while len(started) != 16 or host._payloads.waiting != 100:
                         await asyncio.sleep(.005)
                 await asyncio.wait_for(await_queued(), 3)
-                assert len(started) == len(received) == host._queue.active == 16
+                # Every input is accepted, but only admitted bodies reach the SDK.
+                assert len(received) == 116
+                assert len(started) == host._queue.active == host._payloads.active == 16
                 assert not any(task.done() for task in running)
                 running[-1].cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await running[-1]
-                assert host._queue.waiting == 99
+                assert host._payloads.waiting == 99
             finally:
                 release.set()
             responses = await asyncio.wait_for(asyncio.gather(*running[:-1]), 10)
             assert all(response[0]["status"] == 200 for response in responses)
-            assert len(started) == len(received) == 115
+            assert len(started) == 115 and len(received) == 116
+            assert host._payloads.active == host._payloads.waiting == host._payloads.bytes == 0
             assert host._queue.active == host._queue.waiting == 0
             assert (await request())[0]["status"] == 200
     asyncio.run(scenario())
@@ -306,9 +309,9 @@ def test_actual_socket_disconnect_cancels_queued_sdk_write_and_same_id_writes_on
                 try:
                     await until(lambda: len(entered) == 2)
                     queued = asyncio.create_task(env.app(scope, receive, send))
-                    await until(lambda: env.runtime._write_lane._queue.waiting == 1)
+                    await until(lambda: env.runtime.transport_host._write_payloads.waiting == 1)
                     disconnected.set()  # ASGI event, without cancelling the request task.
-                    await until(lambda: env.runtime._write_lane._queue.waiting == 0)
+                    await until(lambda: env.runtime.transport_host._write_payloads.waiting == 0)
                     assert not any(method == "post" for method, _, _ in env.calls)
                     assert env.runtime._write_lane.active_count == 2
                 finally:

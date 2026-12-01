@@ -5,23 +5,33 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import threading
 import time
+import anyio
 
 from starlette.responses import JSONResponse
 
 from app.local_mcp.capacity import request_disconnected
 from app.local_mcp.worker_lifecycle import WorkerLifecycle, RequestLease, request_lease
 from app.infra.work_queue import WorkQueue
+from app.local_mcp.payload_admission import BufferedRequest, ClientLeft, PayloadBudget, PayloadTooLarge
 
 
 parser_admission = ContextVar("ltm_mcp_parser_admission", default=None)
 
 
 class TransportHost:
-    def __init__(self, applications, capacity=16, *, factory=None, quiescent=lambda: True):
+    def __init__(self, applications, capacity=16, *, factory=None, quiescent=lambda: True,
+                 write_tools=lambda: ()):
         # Eight business workers plus control/SDK headroom. Bound body parsers
         # without letting ordinary work exhaust authentication/health dispatch.
         self.applications = applications
         self._queue = WorkQueue(capacity)
+        self._payloads = PayloadBudget(capacity)
+        self._write_payloads = PayloadBudget(2)
+        self._control_payloads = PayloadBudget(capacity, byte_limit=capacity * 64 * 1024)
+        self._large_intake, self._small_intake = WorkQueue(2), WorkQueue(4)
+        self._chunked_intake = WorkQueue(1)
+        self.write_tools = write_tools
+        self._spool_limiter = anyio.CapacityLimiter(2)
         self._worker = WorkerLifecycle(applications, factory=factory, quiescent=quiescent)
         self.monitor_interval, self.probe_timeout = 1.0, .5
 
@@ -50,11 +60,20 @@ class TransportHost:
             yield
 
     def wrap(self, app, *, dynamic=False):
-        async def dispatch(scope, receive, send):
+        async def dispatch(scope, receive, send, payload_started, release_payload, buffered):
             # Readiness is part of admission: recovery waiters own no slots and
             # allocate no SDK session or body parser before a live owner exists.
-            await self._queue.acquire(ready=lambda: self._worker._closing or
-                                      self._worker.can_dispatch(self._worker.current))
+            gone = buffered.disconnected if buffered is not None else threading.Event()
+            try:
+                await self._queue.acquire(cancelled=gone, ready=lambda: self._worker._closing or
+                                          self._worker.can_dispatch(self._worker.current))
+            except asyncio.CancelledError:
+                if gone.is_set():
+                    raise ClientLeft() from None
+                raise
+            if gone.is_set():
+                self._queue.release()
+                raise ClientLeft()
             if self._worker._closing:
                 self._queue.release()
                 return await JSONResponse({"error": "MCP is not running", "executed": False},
@@ -84,6 +103,11 @@ class TransportHost:
                     # the final body is delivered. It must not revoke that ACK.
                     if not lease.response_complete:
                         disconnected.set()
+
+            if buffered is not None:
+                buffered.on_disconnect = mark_disconnected
+                if gone.is_set():
+                    mark_disconnected()
 
             async def outbound(message):
                 if disconnected.is_set():
@@ -154,9 +178,10 @@ class TransportHost:
             async def execute():
                 nonlocal started
                 with lock:
-                    if cancelled or disconnected.is_set() or not self._worker.can_dispatch(generation):
+                    if cancelled or gone.is_set() or disconnected.is_set() or not self._worker.can_dispatch(generation):
                         return False
                     started = True
+                    payload_started()
                 generation.last_heartbeat = time.monotonic()  # Actual dispatch proves loop progress.
                 task = asyncio.current_task()
                 generation.requests.add(task)
@@ -176,6 +201,7 @@ class TransportHost:
                     generation.leases.discard(lease)
                     self._worker.finish_request(lease)
                     release_parser()
+                    release_payload()
 
             try:
                 operation = execute()
@@ -221,9 +247,59 @@ class TransportHost:
                 if not started:
                     release_parser()
         async def bridge(scope, receive, send):
-            while await dispatch(scope, receive, send) is False:
-                # Retry only a dispatch race: no application or mutation ran.
-                pass
+            buffered = None
+            handed = released = False
+            gate = cost = None
+            ownership = threading.Lock()
+
+            def started():
+                nonlocal handed
+                handed = True
+
+            def release():
+                nonlocal released
+                with ownership:
+                    if released:
+                        return
+                    released = True
+                if cost is not None:
+                    gate.release(cost)
+                if buffered is not None:
+                    buffered.close()
+
+            try:
+                if scope.get("method") == "POST":
+                    buffered = BufferedRequest(receive, self._spool_limiter)
+                    headers = dict(scope.get("headers", []))
+                    try:
+                        small = 0 <= int(headers.get(b"content-length", b"-1")) <= 4096
+                    except ValueError:
+                        small = False
+                    intake = self._chunked_intake if b'content-length' not in headers else (
+                        self._small_intake if small else self._large_intake)
+                    # Acquire before receive(): a slow disk must not retain one
+                    # entire ASGI chunk for every waiting connection.
+                    async with intake.slot():
+                        await buffered.collect()
+                    write = (buffered.method == 'tools/call' and isinstance(buffered.tool, str)
+                             and buffered.tool in self.write_tools())
+                    gate = self._control_payloads if buffered.control else self._write_payloads if write else self._payloads
+                    cost = await gate.acquire(buffered.size, cancelled=buffered.disconnected, control=buffered.control)
+                    receive = buffered.receive
+                else:
+                    gate = self._control_payloads
+                    cost = await gate.acquire(0, cancelled=threading.Event(), control=True)
+                while await dispatch(scope, receive, send, started, release, buffered) is False:
+                    # Retry only a dispatch race: no application or mutation ran.
+                    pass
+            except ClientLeft:
+                return
+            except PayloadTooLarge:
+                return await JSONResponse({"error": "MCP request exceeds 16 MiB", "executed": False},
+                                          status_code=413)(scope, receive, send)
+            finally:
+                if not handed:
+                    release()
         return _Endpoint(bridge)
 
 
