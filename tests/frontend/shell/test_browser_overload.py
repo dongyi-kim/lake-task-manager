@@ -13,8 +13,8 @@ STATIC_ROOT = REPO_ROOT / "app/static"
 SCENARIOS = {
     "read_flood_and_cancellation": r"""
       const pool = new RequestPool();
-      const gates = Array.from({length: 38}, deferred);
-      const controllers = Array.from({length: 38}, () => new AbortController());
+      const gates = Array.from({length: 70}, deferred);
+      const controllers = Array.from({length: 70}, () => new AbortController());
       const fetched = [], finished = [];
       async function request(index) {
         const release = await pool.acquire(controllers[index].signal);
@@ -26,40 +26,39 @@ SCENARIOS = {
           release(); release(); // Cleanup can be called twice without transferring two permits.
         }
       }
-      const pending = Array.from({length: 38}, (_, index) => request(index));
+      const pending = Array.from({length: 70}, (_, index) => request(index));
       const outcomes = Promise.allSettled(pending); // Observe queued aborts immediately.
       await turn();
       assert.equal(pool.active, 6);
-      assert.equal(pool.queue.length, 32);
+      assert.equal(pool.queue.length, 64, 'requests beyond the former queue cap are retained');
       assert.deepEqual(fetched, [0, 1, 2, 3, 4, 5]);
-      await assert.rejects(pool.acquire(), error => error.status === 429
-        && error.code === 'browser_capacity' && error.executed === false && error.retryable === true);
       controllers[6].abort(); controllers[7].abort();
       await turn();
-      assert.equal(pool.queue.length, 30);
+      assert.equal(pool.queue.length, 62);
       assert.equal(pool.active, 6);
       assert(!fetched.includes(6) && !fetched.includes(7));
       const alreadyAborted = new AbortController(); alreadyAborted.abort();
       await assert.rejects(pool.acquire(alreadyAborted.signal), {name: 'AbortError'});
-      assert.equal(pool.queue.length, 30);
+      assert.equal(pool.queue.length, 62);
 
       // An active caller's abort does not complete a non-cooperative owner.
       // Capacity stays owned until its real I/O finally reaches cleanup.
       controllers[0].abort();
       await turn();
       assert.equal(pool.active, 6);
-      assert.equal(pool.queue.length, 30);
+      assert.equal(pool.queue.length, 62);
       assert.equal(fetched.length, 6);
       assert(!finished.includes(0));
       gates[0].resolve('finished after abort');
       await turn();
       assert.equal(pool.active, 6);
-      assert.equal(pool.queue.length, 29);
+      assert.equal(pool.queue.length, 61);
       assert.equal(fetched.at(-1), 8);
       for (const gate of gates) gate.resolve('done');
       const settled = await outcomes;
       assert.equal(settled.filter(row => row.status === 'rejected').length, 2);
-      assert.equal(fetched.length, 36);
+      assert.equal(fetched.length, 68);
+      assert.deepEqual(fetched, Array.from({length:70},(_,i)=>i).filter(i=>i!==6 && i!==7));
       assert(!fetched.includes(6) && !fetched.includes(7));
       assert.equal(pool.active, 0);
       assert.equal(pool.queue.length, 0);
@@ -68,18 +67,23 @@ SCENARIOS = {
       release(); release();
       assert.equal(pool.active, 0);
     """,
-    "write_lane_is_independent_and_never_queued": r"""
-      const reads = new RequestPool(6, 32), writes = new RequestPool(2, 0);
+    "write_lane_is_independent_and_queued": r"""
+      const reads = new RequestPool(6), writes = new RequestPool(2);
       const readOwners = await Promise.all(Array.from({length: 6}, () => reads.acquire()));
       const writeOwners = await Promise.all([writes.acquire(), writes.acquire()]);
       const controller = new AbortController();
-      await assert.rejects(writes.acquire(controller.signal), error => error.status === 429
-        && error.executed === false && error.code === 'browser_capacity');
+      const cancelled = writes.acquire(controller.signal);
+      const aborted = assert.rejects(cancelled, {name:'AbortError'});
+      let admitted = false;
+      const queued = writes.acquire().then(release=>{admitted=true;return release;});
+      await turn();
       assert.equal(writes.active, 2);
-      assert.equal(writes.queue.length, 0);
+      assert.equal(writes.queue.length, 2);
+      assert.equal(admitted,false);
+      controller.abort(); await aborted;
       assert.equal(reads.active, 6);
       writeOwners[0]();
-      const nextWrite = await writes.acquire();
+      const nextWrite = await queued;
       assert.equal(writes.active, 2);
       assert.equal(reads.active, 6);
       assert.equal(reads.queue.length, 0);

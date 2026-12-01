@@ -1,5 +1,6 @@
 """Real form encoding and provider boundaries; no Jira/SSO/network calls."""
 
+import asyncio
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
@@ -76,9 +77,9 @@ def sso(*responses):
     provider._context = SimpleNamespace(request=sender)
     jobs = []
 
-    def submit(fn, priority=0, *, may_commit=False):
+    def submit(fn, priority=0, *, may_commit=False, lane=None):
         jobs.append((priority, may_commit))
-        return fn()
+        return asyncio.run(fn())
 
     provider._submit = submit
     return provider, sender, jobs

@@ -134,7 +134,7 @@ def test_initial_cached_auxiliary_sections_and_failed_quiet_read_remain_visible(
         api,DIALOG_PANEL_ORDER:[],recordOpen:()=>{}
       }).load;
       const state={keyId:'DL-1',beginUpdateView:()=>{},loadTimeline:()=>{},v:null,
-        err:'prior error',children:[],siblings:[],ancestors:[],atts:[],docs:[],related:[]};
+        err:'prior error',children:[],siblings:[],ancestors:[],atts:[],docs:[],related:[],_loadDialogPanel:()=>{}};
       const loading=load.call(state,false,false);
       assert.deepEqual(state.children,[{key:'DL-2'}],'cached children show before detail returns');
       assert.deepEqual(state.atts,[{id:'a'}]);assert.deepEqual(state.docs,[{id:'d'}]);
@@ -143,4 +143,103 @@ def test_initial_cached_auxiliary_sections_and_failed_quiet_read_remain_visible(
       const refresh=load.call(state,true,true);reject(new Error('still unavailable'));
       assert.equal(await refresh,false);assert.equal(state.v.statusCategory,'done');
       assert.deepEqual(state.children,[{key:'DL-2'}]);assert.equal(state.descBase,'unsaved');
+    """)
+
+
+def test_description_edit_waits_only_for_its_own_fresh_body_and_uses_the_fresh_edit_source():
+    run_dialog("""
+      const pending=[];
+      const api={ticket:(key,fresh)=>{assert.equal(fresh,true);return new Promise((resolve,reject)=>pending.push({resolve,reject}));}};
+      const start=method('    async startDescEdit()', '    watchDesc()', {api}).startDescEdit;
+      const state={keyId:'DL-1',_req:1,v:{descriptionHtml:'cached base',descriptionEditHtml:'cached edit'},
+        descEdit:false,descPreparing:false,timelineLoading:true,
+        largeDescription:()=>false,watchDesc:()=>{},stopWatchDesc:()=>{},$refs:{}};
+      const first=start.call(state);
+      assert.equal(state.descEdit,false,'fresh description must succeed before the editor opens');
+      assert.equal(state.descPreparing,true);
+      pending.shift().resolve({descriptionHtml:'fresh baseline',descriptionEditHtml:'fresh edit source'});
+      await first;
+      assert.equal(state.descEdit,true);assert.equal(state.descPreparing,false);
+      assert.equal(state.descBase,'fresh baseline');assert.equal(state.descInitial,'fresh edit source');
+      assert.equal(state.timelineLoading,true,'history is not a dependency of editing');
+      assert.equal(state.descConflict,false);
+    """)
+
+
+def test_failed_description_preparation_stays_read_only_and_retry_requires_new_fresh_read():
+    run_dialog("""
+      const pending=[];
+      const api={ticket:(key,fresh)=>{assert.equal(fresh,true);return new Promise((resolve,reject)=>pending.push({resolve,reject}));}};
+      const start=method('    async startDescEdit()', '    watchDesc()', {api}).startDescEdit;
+      const state={keyId:'DL-1',v:{descriptionHtml:'cached base'},descEdit:false,
+        largeDescription:()=>false,watchDesc:()=>{throw new Error('failed fresh read cannot start watcher');}};
+      const first=start.call(state);pending.shift().reject(new Error('fresh unavailable'));await first;
+      assert.equal(state.descEdit,false);assert.equal(state.descPreparing,false);
+      assert.equal(state.v.descriptionHtml,'cached base');assert.equal(state.descErr,'fresh unavailable');
+      const retry=start.call(state);assert.equal(state.descEdit,false);assert.equal(state.descPreparing,true);
+      pending.shift().resolve({});await retry;
+      assert.equal(state.descEdit,false,'an incomplete successful response is not a fresh body');
+      assert.equal(state.v.descriptionHtml,'cached base');
+    """)
+
+
+def test_cancelled_or_navigated_preparation_cannot_open_an_editor_or_replace_a_new_session():
+    run_dialog("""
+      const pending=[];
+      const api={ticket:(key,fresh)=>{assert.equal(fresh,true);return new Promise(resolve=>pending.push(resolve));}};
+      const start=method('    async startDescEdit()', '    watchDesc()', {api}).startDescEdit;
+      const cancel=method('    async cancelDescEdit()', '    cancelSumEdit()').cancelDescEdit;
+      const state={keyId:'DL-1',v:{descriptionHtml:'cached base'},descEdit:false,
+        largeDescription:()=>false,watchDesc:()=>{},stopWatchDesc:()=>{},$refs:{}};
+      const first=start.call(state);await cancel.call(state);
+      const second=start.call(state);
+      pending.shift()({descriptionHtml:'cancelled response'});await first;
+      assert.equal(state.descEdit,false);assert.equal(state.descPreparing,true);
+      pending.shift()({descriptionHtml:'current response'});await second;
+      assert.equal(state.descInitial,'current response');assert.equal(state.descEdit,true);
+      state.descEdit=false;
+      const third=start.call(state);state.keyId='DL-2';
+      pending.shift()({descriptionHtml:'DL-1 late response'});await third;
+      assert.equal(state.descEdit,false);assert.equal(state.descInitial,'current response');
+    """)
+
+
+def test_description_watch_and_pending_cancel_do_not_touch_reopened_editor():
+    run_dialog("""
+      const pending=[]; let tick;
+      globalThis.setInterval=fn=>{tick=fn;return 1;};
+      const api={ticket:()=>new Promise(resolve=>pending.push(resolve))};
+      const watch=method('    watchDesc()', '    stopWatchDesc()', {api}).watchDesc;
+      const cancel=method('    async cancelDescEdit()', '    cancelSumEdit()').cancelDescEdit;
+      const state={keyId:'DL-1',_descEditId:1,descEdit:true,descBase:'base',descConflict:false,
+        stopWatchDesc:()=>{},$refs:{ded:{flushDraft:()=>new Promise(resolve=>pending.push(resolve))}}};
+      watch.call(state);const oldWatch=tick();
+      const oldCancel=cancel.call(state);
+      state._descEditId=2; state.descBase='reopened base';
+      pending.shift()({descriptionHtml:'old description'});await oldWatch;
+      pending.shift()(true);await oldCancel;
+      assert.equal(state.descConflict,false);assert.equal(state.descEdit,true);
+      watch.call(state);const nextWatch=tick();state.keyId='DL-2';
+      pending.shift()({descriptionHtml:'DL-1 response'});await nextWatch;
+      assert.equal(state.descConflict,false);
+    """)
+
+
+def test_delayed_save_cannot_overwrite_another_ticket_or_close_reopened_editor():
+    run_dialog("""
+      const pending=[];
+      const api={updateFields:(key,fields)=>new Promise(resolve=>pending.push({key,fields,resolve}))};
+      const saveSum=method('    async saveSum()', '    async saveDesc(', {api}).saveSum;
+      const saveDesc=method('    async saveDesc(', '    async onFieldSaved()', {api}).saveDesc;
+      const state={keyId:'DL-1',_sumEditId:1,_descEditId:1,sumDraft:'saved title',v:{summary:'old'},
+        onFieldSaved:()=>{throw new Error('stale save cannot refresh another editor');},stopWatchDesc:()=>{}};
+      const title=saveSum.call(state);
+      state.keyId='DL-2';state._sumEditId=2;state.v={summary:'DL-2 title'};state.sumBusy=false;
+      pending.shift().resolve({ok:true});await title;
+      assert.equal(state.v.summary,'DL-2 title');assert.equal(state.sumBusy,false);
+      state.keyId='DL-1';state.descEdit=true;
+      const description=saveDesc.call(state,'saved body');
+      state._descEditId=2;state.descInitial='new unsaved body';state.descBusy=false;
+      pending.shift().resolve({ok:true});await description;
+      assert.equal(state.descEdit,true);assert.equal(state.descInitial,'new unsaved body');
     """)

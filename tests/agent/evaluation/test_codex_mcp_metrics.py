@@ -86,7 +86,7 @@ def test_paid_preflight_is_in_cumulative_cost_but_separate_from_case_metrics():
     assert result["cumulativeModelMetrics"]["durationSeconds"] == 3
 
 
-def test_wire_metrics_capture_discovery_and_rejected_calls_without_arguments(tmp_path):
+def test_wire_metrics_capture_discovery_invalid_and_queued_calls_without_arguments(tmp_path):
     import json
     import httpx
     from tools.codex_mcp_eval.fixture import EvaluationFixture
@@ -103,26 +103,44 @@ def test_wire_metrics_capture_discovery_and_rejected_calls_without_arguments(tmp
         with httpx.Client() as http:
             assert http.post(fixture.url, json={"jsonrpc": "2.0", "id": 999,
                                                "method": "tools/list"}).status_code == 401
-            permits = fixture.runtime.transport_host._permits
+            from concurrent.futures import ThreadPoolExecutor
+            import time
+            queue = fixture.runtime.transport_host._queue
             acquired = 0
             try:
-                while permits.acquire(blocking=False):
-                    acquired += 1
-                capacity = http.post(fixture.url,
-                    headers={"Authorization": "Bearer " + fixture.token, "Accept": "application/json, text/event-stream"},
-                    json={"jsonrpc": "2.0", "id": "capacity", "method": "tools/call",
-                          "params": {"name": "get_ticket", "arguments": {"key": "DL-9090"}}})
-                assert capacity.status_code == 429
+                async def occupy():
+                    for _ in range(queue.capacity):
+                        await queue.acquire()
+                anyio.run(occupy)
+                acquired = queue.capacity
+                def queued_call():
+                    return http.post(fixture.url,
+                        headers={"Authorization": "Bearer " + fixture.token, "Accept": "application/json, text/event-stream"},
+                        json={"jsonrpc": "2.0", "id": "capacity", "method": "tools/call",
+                              "params": {"name": "get_ticket", "arguments": {"key": "DL-9090"}}})
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(queued_call)
+                    deadline = time.monotonic() + 5
+                    while queue.waiting != 1:
+                        assert time.monotonic() < deadline
+                        time.sleep(.01)
+                    assert not pending.done()
+                    for _ in range(acquired):
+                        queue.release()
+                    acquired = 0
+                    capacity = pending.result(timeout=10)
+                assert capacity.status_code == 200
+                assert capacity.json()['result']['structuredContent']['ok'] is True
             finally:
                 for _ in range(acquired):
-                    permits.release()
+                    queue.release()
         calls = fixture.protocol_calls
         assert sum(call["method"] == "tools/call" for call in calls) == 2
         assert sum(call["method"] == "tools/list" for call in calls) == 1
         assert any(call["method"] in {"initialize", "server/discover"} for call in calls)
         rejected = next(call for call in calls if call["method"] == "tools/call")
         assert rejected["isError"] is True and rejected["httpStatus"] == 200
-        assert any(call["id"] == "capacity" and call["isError"] and call["httpStatus"] == 429 for call in calls)
+        assert any(call["id"] == "capacity" and not call["isError"] and call["httpStatus"] == 200 for call in calls)
         assert "private-canary" not in json.dumps(calls)
         assert fixture.token not in json.dumps(calls)
         assert all("arguments" not in call and "params" not in call for call in calls)

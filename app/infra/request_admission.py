@@ -1,6 +1,6 @@
 """Bound HTTP work and body parsing before FastAPI allocates or queues handlers.
 
-There is no waiting queue: callers receive an explicit unexecuted 429. JSON/API
+Waiting callers retain only their ASGI connection, never a handler thread. JSON/API
 bodies are limited to 16 MiB; attachment requests allow 64 MiB plus 1 MiB of
 multipart overhead, with only one upload in flight. Existing domain limits
 (including Confluence's 10 MiB attachment limit) still apply.
@@ -17,7 +17,9 @@ from urllib.parse import parse_qs
 import anyio
 from starlette.responses import JSONResponse
 
-from app.auth.base import UpstreamBusy
+from app.auth.base import UpstreamBusy, write_upstream
+from contextlib import nullcontext
+from app.infra.work_queue import WorkQueue, request_cancelled
 
 
 _UPLOAD = re.compile(r"(?:/api/ticket/[^/]+/attachment|/api/confluence/pages/[^/]+/attachments)/?$")
@@ -38,21 +40,13 @@ class RequestAdmissionMiddleware:
         self._business = self._control = self._uploads = 0
         self._file_limiter = anyio.CapacityLimiter(2)
         self._requests = set()
+        self._read_queue = WorkQueue(capacity)
+        self._write_queue = WorkQueue(min(2, capacity))
+        self._control_queue = WorkQueue(control_capacity)
+        self._auth_queue = WorkQueue(2)
+        self._interactive_queue = WorkQueue(1)
+        self._upload_queue = WorkQueue(1)
         self.activity = activity if activity is not None else {}
-
-    def _acquire(self, control, upload):
-        with self._lock:
-            if control:
-                if self._control >= self.control_capacity:
-                    return False
-                self._control += 1
-            else:
-                if self._business >= self.capacity or (upload and self._uploads):
-                    return False
-                self._business += 1
-                self._uploads += int(upload)
-            self.activity["http"] = self._business + self._control
-            return True
 
     def _release(self, control, upload):
         with self._lock:
@@ -84,10 +78,29 @@ class RequestAdmissionMiddleware:
                 or (path.rstrip('/') == '/api/tracking/runs' and
                     parse_qs(scope.get('query_string', b'').decode('ascii', errors='ignore')).get('view') == ['status'])))
         upload = method == "POST" and bool(_UPLOAD.fullmatch(path))
-        if not self._acquire(control, upload):
-            return await self._reject(scope, receive, send, 429, "request_capacity",
-                                      "요청이 많아 실행하지 않았습니다. 잠시 후 다시 시도해 주세요.")
+        auth = path.startswith('/api/auth/') or path.rstrip('/') in {'/api/login', '/api/status'}
+        interactive = method == 'GET' and bool(re.fullmatch(r'/api/ticket/[^/]+(?:/(?:editmeta|menu))?/?', path)) and (
+            path.rstrip('/').endswith(('/editmeta', '/menu')) or
+            parse_qs(scope.get('query_string', b'').decode('ascii', errors='ignore')).get('fresh') == ['1'])
+        queue = self._upload_queue if upload else self._auth_queue if auth else self._control_queue if control else (
+            self._interactive_queue if interactive else self._read_queue if method in {'GET', 'HEAD'} else self._write_queue)
+        await queue.acquire()
+        # Counting is observational; admission belongs to the queues above.
+        with self._lock:
+            if control or auth:
+                self._control += 1
+            else:
+                self._business += 1
+                self._uploads += int(upload)
+            self.activity['http'] = self._business + self._control
+        control = control or auth
         disconnected = asyncio.Event()
+        response_complete = asyncio.Event()
+
+        async def outbound(message):
+            await send(message)
+            if message['type'] == 'http.response.body' and not message.get('more_body', False):
+                response_complete.set()
 
         async def relay(fn, *args, receiving=False):
             def gone():
@@ -103,7 +116,7 @@ class RequestAdmissionMiddleware:
             departed = asyncio.create_task(disconnected.wait())
             try:
                 done, _ = await asyncio.wait((operation, departed), return_when=asyncio.FIRST_COMPLETED)
-                if departed in done:
+                if departed in done and operation not in done:
                     return gone()
                 try:
                     result = await operation
@@ -122,11 +135,12 @@ class RequestAdmissionMiddleware:
         # downstream handler lease. Raw Task.cancel otherwise abandons a running
         # AnyIO sync worker and releases admission before its write has finished.
         task = asyncio.create_task(self._serve(scope, lambda: relay(receive, receiving=True),
-            lambda message: relay(send, message), control, upload, disconnected))
+            lambda message: relay(outbound, message), control, upload, disconnected, receive, response_complete, interactive))
         with self._lock:
             self._requests.add(task)
 
         def finished(done):
+            queue.release()
             with self._lock:
                 self._requests.discard(done)
             if not done.cancelled():
@@ -139,17 +153,20 @@ class RequestAdmissionMiddleware:
             disconnected.set()
             raise
 
-    async def _serve(self, scope, receive, send, control, upload, disconnected):
-        spool = None
+    async def _serve(self, scope, receive, send, control, upload, disconnected, socket_receive, response_complete, interactive):
+        spool = watcher = None
         try:
             if disconnected.is_set():
                 return
             if not control and self.pressure_check is not None:
-                try:
-                    self.pressure_check()
-                except UpstreamBusy:
-                    return await self._reject(scope, receive, send, 429, "resource_pressure",
-                                              "앱이 처리 중이어서 실행하지 않았습니다. 잠시 후 다시 시도해 주세요.")
+                while not disconnected.is_set():
+                    try:
+                        self.pressure_check()
+                        break
+                    except UpstreamBusy:
+                        await asyncio.sleep(.2)
+                if disconnected.is_set():
+                    return
             limit = self.max_upload_bytes if upload else self.max_body_bytes
             lengths = [value for name, value in scope.get("headers", []) if name.lower() == b"content-length"]
             try:
@@ -186,10 +203,28 @@ class RequestAdmissionMiddleware:
             remaining = size
             body_delivered = False
 
+            async def watch_disconnect():
+                while not disconnected.is_set():
+                    # No relay scheduling gap: an already-buffered disconnect
+                    # must be observed before a queued mutation is dispatched.
+                    message = await socket_receive()
+                    if message['type'] == 'http.disconnect':
+                        if not response_complete.is_set():
+                            disconnected.set()
+                        return
+                    # Some ASGI adapters repeat an empty request after its last
+                    # body. Yield rather than monopolize the event loop.
+                    await asyncio.sleep(.05)
+
+            watcher = asyncio.create_task(watch_disconnect())
+            # Catch a socket that left while queued before dispatching a write.
+            await asyncio.sleep(0)
+
             async def replay_receive():
                 nonlocal remaining, body_delivered
                 if body_delivered:
-                    return await receive()
+                    await disconnected.wait()
+                    return {'type': 'http.disconnect'}
                 if remaining:
                     chunk = await anyio.to_thread.run_sync(partial(spool.read, min(64 * 1024, remaining)),
                                                           limiter=self._file_limiter)
@@ -200,9 +235,17 @@ class RequestAdmissionMiddleware:
                 return {"type": "http.request", "body": b"", "more_body": False}
 
             if not disconnected.is_set():
-                return await self.app(scope, replay_receive, send)
+                token = request_cancelled.set(disconnected)
+                try:
+                    with write_upstream() if interactive else nullcontext():
+                        return await self.app(scope, replay_receive, send)
+                finally:
+                    request_cancelled.reset(token)
         finally:
             try:
+                if watcher is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
                 if spool is not None:
                     with anyio.CancelScope(shield=True):
                         await anyio.to_thread.run_sync(spool.close, limiter=self._file_limiter)

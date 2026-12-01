@@ -215,11 +215,14 @@ def test_status_and_cancel_remain_available_when_business_lane_is_full(tmp_path)
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as http:
             held = asyncio.create_task(http.get("/api/hold"))
+            queued = None
             try:
                 with anyio.fail_after(5):
                     while not entered.is_set():
                         await anyio.sleep(.005)
-                assert (await http.get("/api/hold")).status_code == 429
+                queued = asyncio.create_task(http.get("/api/hold"))
+                await anyio.sleep(.1)
+                assert not queued.done()
                 with anyio.fail_after(2):
                     response = await http.get(f"{BASE}/{run_id}/status")
                     assert response.status_code == 200
@@ -233,5 +236,7 @@ def test_status_and_cancel_remain_available_when_business_lane_is_full(tmp_path)
             finally:
                 release.set()
                 await held
+                if queued is not None:
+                    assert (await queued).status_code == 200
 
     asyncio.run(scenario())

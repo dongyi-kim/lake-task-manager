@@ -3,6 +3,8 @@
 앱 전반이 기대는 하부 서비스. 특정 기능에 속하지 않는다.
 
 ## 파일
+- **work_queue.py** — 실행량만 제한하는 취소 가능 우선순위/FIFO 대기열과 요청 취소 컨텍스트. 대기 항목은 스레드나 본문 파서를 점유하지 않는다.
+- **request_admission.py** — 조회·편집 준비·저장·인증·제어·첨부 실행 용량 분리, 디스크 본문 스풀, 대기·실행 취소 구분.
 - **process_identity.py** — Windows base Python 이미지·런타임 DLL을 `LakeTaskManager.exe`/`LakeTaskManagerDev.exe`로 준비하고 앱 시작 전에 해당 프로세스로 교체.
 - **cache.py** — SQLite TTL 캐시. **2단계 TTL**(outdated/dead)로 오프라인·SSO 만료에도 화면을 지키고,
   `get_or_set`(폴백) · `get_or_set_swr`(stale-while-revalidate) · exact-key 묶음 무효화 · TTL prefix

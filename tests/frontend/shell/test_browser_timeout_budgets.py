@@ -27,7 +27,7 @@ SCENARIOS = {
       assert(timers.at(-1).milliseconds > (60 + 930) * 1000,
         'upload UI covers maximum backend queue + running budget with cleanup margin');
     """,
-    "queue_uses_original_deadline_and_started_write_is_not_replayed": r"""
+    "queue_wait_has_no_network_deadline_and_started_write_is_not_replayed": r"""
       const gates = [], fetched = [];
       globalThis.fetch = (url, options) => {
         fetched.push(url);
@@ -37,43 +37,43 @@ SCENARIOS = {
       };
       const active = Array.from({length: 6}, (_, index) => api.raw('/held/' + index));
       await turn();
-      assert.equal(fetched.length, 4);
-      const notStarted = api.raw('/not-started-write', {method: 'POST', mutation: true});
-      const notStartedTimeout = timers.at(-1);
-      const notUncertain = assert.rejects(notStarted, error => error.reason === 'request_timeout'
-        && error.executed === false && !error.uncertain);
+      assert.equal(fetched.length, 3);
+      assert.equal(timers.length, 3, 'only dispatched reads have a network deadline');
+      const caller = new AbortController();
+      const queued = api.raw('/queued', {signal: caller.signal, timeoutMs: 1});
+      const cancelled = assert.rejects(queued, error => error.name === 'AbortError'
+        && !error.uncertain);
       await turn();
-      notStartedTimeout.callback();
-      await notUncertain;
-      assert(!fetched.includes('/not-started-write'), 'network admission precedes mutation dispatch');
-      const queued = api.raw('/queued');
-      const queuedTimeout = timers.at(-1);
-      const refused = assert.rejects(queued, error => error.reason === 'request_timeout'
-        && error.executed === false && error.retryable === true && !error.uncertain);
-      await turn();
-      assert.equal(fetched.length, 4, 'queued requests have a deadline before network dispatch');
-      assert.equal(queuedTimeout.milliseconds, 240000);
-      queuedTimeout.callback();
-      await refused;
+      assert.equal(timers.length, 3, 'queue admission does not start the caller network budget');
+      caller.abort(); await cancelled;
       assert(!fetched.includes('/queued'));
-      for(let index=0;index<6;index++) {
-        await turn();
-        gates[index].resolve(json({ok: true}));
-      }
-      await Promise.all(active);
-      await turn();
 
+      // Writes progress independently from held reads. Only one write is sent;
+      // a cancelled queued mutation cannot execute after its predecessor finishes.
       const write = api.raw('/write', {method: 'POST', mutation: true, timeoutMs: 19});
+      await turn();
       const writeTimeout = timers.at(-1);
+      assert.equal(writeTimeout.milliseconds, 19);
       const uncertain = assert.rejects(write, error => error.reason === 'request_timeout'
         && error.uncertain === true && error.retryable === false);
+      const writeCaller = new AbortController();
+      const queuedWrite = api.raw('/not-started-write', {method:'POST', mutation:true,
+        signal:writeCaller.signal, timeoutMs:1});
+      const noLateWrite = assert.rejects(queuedWrite, error => error.name === 'AbortError' && !error.uncertain);
       await turn();
-      assert.equal(writeTimeout.milliseconds, 19);
-      assert.equal(fetched.filter(url => url === '/write').length, 1);
-      writeTimeout.callback();
-      await uncertain;
+      assert.equal(timers.at(-1), writeTimeout);
+      writeCaller.abort(); await noLateWrite;
+      writeTimeout.callback(); await uncertain;
       await turn();
       assert.equal(fetched.filter(url => url === '/write').length, 1, 'a timed-out started write is never replayed');
+      assert(!fetched.includes('/not-started-write'));
+      for (let index=0;index<gates.length;index++) {
+        gates[index].resolve(json({ok:true}));
+        await turn();
+      }
+      await Promise.all(active);
+      assert.equal(fetched.filter(url=>url.startsWith('/held/')).length,6);
+      assert(timers.every(timer=>timer.cleared));
     """,
 }
 

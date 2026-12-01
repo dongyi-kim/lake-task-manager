@@ -45,3 +45,9 @@ saved evidence; oversized legacy reports remain stored with an explicit paused s
 Only one expensive report projection is admitted at a time. Large comment display uses an explicit
 plain preview and original-ticket action; raw bodies stay intact. Detail evidence is paged 50 at a time,
 with full counts and selected-event navigation preserved.
+
+New collection requests are persisted as queued runs and share one collector thread. Waiting jobs
+hold metadata rather than raw checkpoint graphs, can be cancelled before collection starts, and do
+not inherit the creator HTTP connection's lifetime. Expensive report reads wait for their slot rather
+than refusing overlapping readers. Local pressure before collection waits for recovery; pressure
+during a large collection still preserves the last durable checkpoint.

@@ -9,6 +9,7 @@ from fastapi import FastAPI
 import pytest
 
 from app.local_mcp.transport_host import TransportHost
+from app.infra.work_queue import WorkQueue
 
 
 async def session_tasks(runtime):
@@ -46,7 +47,7 @@ def test_blocked_sdk_catalog_does_not_block_ui_or_queue_cancelled_requests(build
         return await original()
 
     env.runtime.server.list_tools = blocked_catalog
-    env.runtime.transport_host._permits = threading.BoundedSemaphore(2)
+    env.runtime.transport_host._queue = WorkQueue(2)
 
     @env.app.get("/health/live")
     async def health():
@@ -61,26 +62,30 @@ def test_blocked_sdk_catalog_does_not_block_ui_or_queue_cancelled_requests(build
                 def request(index):
                     return http.post("/mcp", json={"jsonrpc": "2.0", "id": index, "method": "tools/list"})
                 first = asyncio.create_task(request(1))
-                pending = None
+                pending = queued = None
                 try:
                     assert await asyncio.to_thread(entered.wait, 2)
                     for _ in range(3):
                         response = await asyncio.wait_for(http.get("/health/live"), .5)
                         assert response.json() == {"status": "ok"}
                     pending = asyncio.create_task(request(2))
-                    await asyncio.sleep(0)
-                    overflow = await asyncio.wait_for(request(3), .5)
-                    assert overflow.status_code == 429 and overflow.json()["executed"] is False
+                    async def wait_for(predicate):
+                        while not predicate():
+                            await asyncio.sleep(.005)
+                    await asyncio.wait_for(wait_for(lambda: env.runtime.transport_host._queue.active == 2), 2)
+                    queued = asyncio.create_task(request(3))
+                    await asyncio.wait_for(wait_for(lambda: env.runtime.transport_host._queue.waiting == 1), 2)
+                    assert not queued.done() and calls == ["catalog"]
                     pending.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await pending
                 finally:
                     release.set()
                     await first
-                await asyncio.sleep(.02)
-                assert calls == ["catalog"]  # Disconnected queued work never runs later.
+                assert (await asyncio.wait_for(queued, 5)).status_code == 200
+                assert calls == ["catalog", "catalog"]  # Cancelled second dispatch never runs.
                 assert (await request(4)).status_code == 200
-                assert calls == ["catalog", "catalog"]
+                assert calls == ["catalog"] * 3
         assert env.runtime.transport_host._loop is None
 
     asyncio.run(scenario())
@@ -105,11 +110,10 @@ def test_transport_releases_admission_after_handler_error_and_lifespan_reentry()
     assert seen == ["ltm-mcp-transport"] * 4
 
 
-def test_default_transport_bounds_body_parsers_and_recovers_after_flood():
+def test_default_transport_queues_flood_before_body_parsing_and_cancels_waiters():
     host = TransportHost([FastAPI()])
     release = threading.Event()
-    started = []
-    received = []
+    started, received = [], []
 
     async def handler(scope, receive, send):
         started.append(1)
@@ -123,29 +127,37 @@ def test_default_transport_bounds_body_parsers_and_recovers_after_flood():
         async with host.lifespan():
             async def request():
                 messages = []
+                consumed = False
                 async def receive():
+                    nonlocal consumed
+                    if consumed:
+                        await asyncio.Future()  # Live socket until the response finishes.
+                    consumed = True
                     received.append(1)
                     return {"type": "http.request", "body": b"", "more_body": False}
                 async def send(message):
                     messages.append(message)
                 await host.wrap(handler)({"type": "http"}, receive, send)
                 return messages
-            running = [asyncio.create_task(request()) for _ in range(16)]
+            running = [asyncio.create_task(request()) for _ in range(116)]
             try:
-                async def await_admitted():
-                    while len(received) < 16:
+                async def await_queued():
+                    while len(received) != 16 or host._queue.waiting != 100:
                         await asyncio.sleep(.005)
-                await asyncio.wait_for(await_admitted(), 2)
-                for _ in range(100):
-                    response = await asyncio.wait_for(request(), .5)
-                    assert response[0]["status"] == 429
-                    assert json.loads(response[1]["body"])["executed"] is False
-                assert len(started) == len(received) == 16
+                await asyncio.wait_for(await_queued(), 3)
+                assert len(started) == len(received) == host._queue.active == 16
+                assert not any(task.done() for task in running)
+                running[-1].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await running[-1]
+                assert host._queue.waiting == 99
             finally:
                 release.set()
-                await asyncio.gather(*running)
+            responses = await asyncio.wait_for(asyncio.gather(*running[:-1]), 10)
+            assert all(response[0]["status"] == 200 for response in responses)
+            assert len(started) == len(received) == 115
+            assert host._queue.active == host._queue.waiting == 0
             assert (await request())[0]["status"] == 200
-            assert len(started) == len(received) == 17
     asyncio.run(scenario())
 
 
@@ -238,4 +250,125 @@ def test_closed_socket_during_response_does_not_leak_sdk_session(build_env):
                 assert isinstance(result["result"]["tools"], list)
             assert env.runtime.transport_host._worker.current is generation
             assert await session_tasks(env.runtime) == 0
+    asyncio.run(scenario())
+
+
+def test_actual_socket_disconnect_cancels_queued_sdk_write_and_same_id_writes_once(build_env):
+    env = build_env()
+    release = threading.Event()
+    entered = []
+
+    def held_write(index: int) -> dict:
+        entered.append(index)
+        assert release.wait(10)
+        return {"index": index}
+
+    env.runtime.register(held_write, read_only=False, output_type=dict)
+
+    async def until(predicate):
+        async def poll():
+            while not predicate():
+                await asyncio.sleep(.005)
+        await asyncio.wait_for(poll(), 3)
+
+    async def scenario():
+        async with env.app.router.lifespan_context(env.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=env.app),
+                    base_url="http://127.0.0.1:4457", headers={
+                    "Authorization": "Bearer " + env.runtime.credentials.token(),
+                    "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"}) as http:
+                def rpc(name, arguments, index):
+                    return http.post("/mcp", json={"jsonrpc": "2.0", "id": index,
+                        "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+                blockers = [asyncio.create_task(rpc("held_write", {"index": index}, index)) for index in range(2)]
+                disconnected = asyncio.Event()
+                arguments = {"body": {"type": "Task", "summary": "Queued disconnected receipt",
+                                      "clientMutationId": "disconnect:queued:0001"}}
+                body = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                                   "params": {"name": "create_task", "arguments": arguments}}).encode()
+                consumed = False
+                scope = {"type": "http", "method": "POST", "path": "/mcp", "root_path": "", "query_string": b"",
+                         "scheme": "http", "server": ("127.0.0.1", 4457), "client": ("127.0.0.1", 1234),
+                         "headers": [(b"host", b"127.0.0.1:4457"), (b"content-type", b"application/json"),
+                                     (b"accept", b"application/json, text/event-stream"),
+                                     (b"authorization", ("Bearer " + env.runtime.credentials.token()).encode()),
+                                     (b"mcp-protocol-version", b"2025-06-18")]}
+                async def receive():
+                    nonlocal consumed
+                    if not consumed:
+                        consumed = True
+                        return {"type": "http.request", "body": body, "more_body": False}
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
+                async def send(message):
+                    pass
+                queued = None
+                try:
+                    await until(lambda: len(entered) == 2)
+                    queued = asyncio.create_task(env.app(scope, receive, send))
+                    await until(lambda: env.runtime._write_lane._queue.waiting == 1)
+                    disconnected.set()  # ASGI event, without cancelling the request task.
+                    await until(lambda: env.runtime._write_lane._queue.waiting == 0)
+                    assert not any(method == "post" for method, _, _ in env.calls)
+                    assert env.runtime._write_lane.active_count == 2
+                finally:
+                    release.set()
+                assert all(response.status_code == 200 for response in await asyncio.gather(*blockers))
+                await asyncio.wait_for(queued, 3)
+                created = await rpc("create_task", arguments, 11)
+                repeated = await rpc("create_task", arguments, 12)
+                assert created.status_code == repeated.status_code == 200
+                first = created.json()["result"]
+                assert not first.get("isError")
+                assert repeated.json()["result"]["structuredContent"] == first["structuredContent"]
+                assert sum(method == "post" and path == "/rest/api/2/issue"
+                           for method, path, _ in env.calls) == 1
+                await until(lambda: env.runtime._write_lane.quiescent)
+                assert await session_tasks(env.runtime) == 0
+    asyncio.run(scenario())
+
+
+def test_running_sdk_write_retains_lease_and_receipt_after_http_cancellation(build_env, monkeypatch):
+    env = build_env()
+    entered, release = threading.Event(), threading.Event()
+    original = env.provider._write
+
+    def write(method, path, *args, **kwargs):
+        if method == "post" and path == "/rest/api/2/issue":
+            entered.set()
+            assert release.wait(10)
+        return original(method, path, *args, **kwargs)
+    monkeypatch.setattr(env.provider, "_write", write)
+
+    async def scenario():
+        async with env.app.router.lifespan_context(env.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=env.app),
+                    base_url="http://127.0.0.1:4457", headers={
+                    "Authorization": "Bearer " + env.runtime.credentials.token(),
+                    "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"}) as http:
+                arguments = {"body": {"type": "Task", "summary": "Running disconnected receipt",
+                                      "clientMutationId": "disconnect:running:0001"}}
+                def request(index):
+                    return http.post("/mcp", json={"jsonrpc": "2.0", "id": index, "method": "tools/call",
+                        "params": {"name": "create_task", "arguments": arguments}})
+                pending = asyncio.create_task(request(1))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 3)
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    assert env.runtime._write_lane.active_count == 1
+                finally:
+                    release.set()
+                async def drained():
+                    while not env.runtime._write_lane.quiescent or await session_tasks(env.runtime):
+                        await asyncio.sleep(.005)
+                await asyncio.wait_for(drained(), 5)
+                first, repeated = await request(2), await request(3)
+                assert first.status_code == repeated.status_code == 200
+                result = first.json()["result"]
+                assert not result.get("isError")
+                assert repeated.json()["result"]["structuredContent"] == result["structuredContent"]
+                assert sum(method == "post" and path == "/rest/api/2/issue"
+                           for method, path, _ in env.calls) == 1
     asyncio.run(scenario())

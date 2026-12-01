@@ -98,12 +98,13 @@ def test_local_memory_pressure_pauses_without_decoding_or_rewriting_checkpoint(t
     snapshot['status'] = 'paused'
     engine.store.save(run['id'], snapshot, checkpoint)
     before = encode(checkpoint)
-    original_reserve = engine._reserve
-    def reserve_then_pressure(run_id):
-        reservation = original_reserve(run_id)
+    original_work = engine._work
+    def work_then_pressure(run_id):
+        # Admission now waits through pressure. Inject only after the collector
+        # starts so this still covers a metadata-only pause mid-collection.
         monkeypatch.setattr(module.resource_pressure, 'check', lambda: (_ for _ in ()).throw(UpstreamBusy('memory pressure')))
-        return reservation
-    monkeypatch.setattr(engine, '_reserve', reserve_then_pressure)
+        return original_work(run_id)
+    monkeypatch.setattr(engine, '_work', work_then_pressure)
     paused = engine.resume(run['id'], background=False, lightweight=True)
     assert paused['status'] == 'paused' and paused['errors'][0]['source'] == 'capacity'
     assert encode(engine.store.read(run['id'])[3]) == before

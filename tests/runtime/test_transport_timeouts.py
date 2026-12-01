@@ -21,11 +21,11 @@ def test_sso_regular_rest_passes_explicit_two_minute_native_timeout(method):
     provider._context = SimpleNamespace(request=SimpleNamespace(**{name: request for name in ("get", "post", "put", "delete")}))
     provider._xsrf_headers = lambda *_args: {}
     if method == "get":
-        provider._fetch("/rest/api/2/issue/DL-1", {}, False)
+        asyncio.run(provider._fetch("/rest/api/2/issue/DL-1", {}, False))
     elif method == "bytes":
-        provider._fetch_bytes("/attachment/1", {})
+        asyncio.run(provider._fetch_bytes("/attachment/1", {}))
     else:
-        provider._write(method, "/rest/api/2/issue/DL-1/comment/1", None, {})
+        asyncio.run(provider._write(method, "/rest/api/2/issue/DL-1/comment/1", None, {}))
     assert len(calls) == 1
     assert calls[0][1]["timeout"] == 120000
     assert provider.QUEUE_TIMEOUT == 60 and provider.JOB_TIMEOUT == 150
@@ -42,7 +42,7 @@ def test_sso_denied_read_identity_probe_stays_inside_running_budget():
     provider.base = "https://jira.example"
     provider._context = SimpleNamespace(request=SimpleNamespace(get=get))
     with pytest.raises(PermissionDenied):
-        provider._fetch("/rest/api/2/issue/DL-1", {}, False, quiet=True)
+        asyncio.run(provider._fetch("/rest/api/2/issue/DL-1", {}, False, quiet=True))
     assert calls == [120000, 20000]
     assert sum(calls) < provider.JOB_TIMEOUT * 1000
 
@@ -55,7 +55,7 @@ def test_silent_renewal_retains_its_own_short_budget():
         return False
     provider._submit = submit
     assert provider.renew_silent([]) is False
-    assert observed == [(30, {})]
+    assert observed == [(None, {'execution_timeout': 30})]
 
 
 @pytest.mark.parametrize("method", ["get_json", "get_bytes", "post_json", "put_json", "delete", "post_multipart"])

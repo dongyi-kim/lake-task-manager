@@ -1,22 +1,22 @@
-import threading
+from contextvars import ContextVar
 
 # 상류 호출 우선순위 — **작은 값이 먼저**(provider 의 우선순위 큐가 최소값부터 꺼낸다).
 #   -1 쓰기      코멘트/본문/업로드. 사용자가 만든 것이라 늦어지면 유실처럼 보이고,
 #                실제로 타임아웃까지 밀리면 진짜 실패한다. 무조건 맨 앞.
 #    0 사용자 조회 화면이 기다리고 있는 읽기.
 #    1 백그라운드 갱신(SWR). 아무도 안 기다리므로 항상 뒤.
-# prod 는 상류가 **단일 큐**(Playwright 전용 스레드 하나)라 이 순서가 곧 체감 성능이고,
-# 쓰기에서는 곧 성패다 — 읽기 몇 개가 앞에 있으면 그만큼 쓰기가 늦어진다.
+# prod는 한 Playwright 소유자의 비동기 실행 슬롯을 공유한다. 복사된 요청 컨텍스트에도
+# 우선순위를 전달해 백그라운드 병렬 조회가 편집 준비를 앞지르지 않게 한다.
 PRIO_WRITE = -1
 PRIO_USER = 0
 PRIO_BACKGROUND = 1
 
-# 호출 지점마다 인자를 넘기지 않으려고 스레드 로컬에 둔다 — provider 가 읽는다.
-_PRIO = threading.local()
+# AnyIO와 병렬 query fan-out이 복사하는 컨텍스트에 둔다.
+_PRIO = ContextVar('ltm_upstream_priority', default=PRIO_USER)
 
 
 def upstream_priority():
-    return getattr(_PRIO, "value", PRIO_USER)
+    return _PRIO.get()
 
 
 class _prio_scope:
@@ -24,13 +24,12 @@ class _prio_scope:
         self._value = value
 
     def __enter__(self):
-        self._prev = getattr(_PRIO, "value", PRIO_USER)
-        _PRIO.value = self._value
+        self._token = _PRIO.set(self._value)
 
     def __exit__(self, *exc):
         # 이전 값으로 되돌린다(0 으로 고정하면 중첩됐을 때 바깥 문맥이 사라진다 —
         # 쓰기 문맥 안에서 백그라운드 블록을 잠깐 쓰면 쓰기 우선순위를 잃는다).
-        _PRIO.value = self._prev
+        _PRIO.reset(self._token)
         return False
 
 
@@ -149,6 +148,16 @@ class PendingUpstreamOperation:
         if error is not None:
             raise error
         return self._result_box[0]
+
+
+class RequestCancelled(Exception):
+    """This individual operation was cancelled before upstream dispatch.
+
+    An enclosing multi-step mutation may already have completed earlier writes;
+    this exception alone never authorizes deleting its pending mutation receipt.
+    """
+
+    executed = False
 
 
 class UpstreamUnavailable(RuntimeError):

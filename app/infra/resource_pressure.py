@@ -1,5 +1,6 @@
 """Small, cached admission checks; no payloads, cache locks or network access."""
 import ctypes
+import asyncio
 import os
 from pathlib import Path
 import threading
@@ -119,6 +120,24 @@ class ResourcePressure:
 
     def snapshot(self):
         return dict(self._state)
+
+    async def wait(self, *, cancelled=None):
+        while True:
+            if cancelled is not None and cancelled.is_set():
+                raise asyncio.CancelledError()
+            try:
+                self.check()
+                return
+            except ResourceBusy:
+                await asyncio.sleep(.2)
+
+    def wait_sync(self):
+        while True:
+            try:
+                self.check()
+                return
+            except ResourceBusy:
+                time.sleep(.2)
 
     def check(self):
         now = self.clock()

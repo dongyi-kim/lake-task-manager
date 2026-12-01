@@ -5,6 +5,7 @@ from concurrent.futures import CancelledError
 from contextvars import copy_context
 from datetime import datetime, timedelta
 import hashlib
+from collections import deque
 from pathlib import Path
 import threading
 import time
@@ -13,6 +14,7 @@ from uuid import uuid4
 from app.auth.base import PermissionDenied, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable, background_upstream
 from app.infra.settings import is_manager, load_people, load_plan
 from app.infra.resource_pressure import resource_pressure
+from app.infra.work_queue import request_cancelled
 from app.domain.progress import VOC_COMPONENT
 from app.tracking.analysis import KST, analyze_issue, build_result, identity_aliases, instant, period_bounds, person
 from app.tracking.source import IncompleteSource, TrackingSource
@@ -47,6 +49,9 @@ class TrackingManager:
         self.result_slots = threading.BoundedSemaphore(1)
         self.workers, self.controls, self.summary_locks = {}, {}, {}
         self._active_run = None
+        self._collector_lock = threading.Lock()
+        self._pending_runs = deque()
+        self._runner = None
 
     def authorize(self):
         me = self.client.current_user_for_authorization()
@@ -164,10 +169,9 @@ class TrackingManager:
         return snapshot, checkpoint
 
     def get(self, run_id):
-        if not self.result_slots.acquire(blocking=False):
-            raise UpstreamBusy("Tracking 결과를 읽고 있습니다. 잠시 후 다시 시도해 주세요.")
+        self.result_slots.acquire()
         try:
-            resource_pressure.check()
+            resource_pressure.wait_sync()
             snapshot, checkpoint = self._owned(run_id, checkpoint_fields=("issues", "sources"))
             result = present_comments(snapshot, self.client, checkpoint)
             limits.require_size(result, limits.MAX_SNAPSHOT_BYTES, "result")
@@ -179,10 +183,9 @@ class TrackingManager:
         owner, scope = self.authorize()
         if lightweight:
             return self.store.recent(owner, scope, lightweight=True)
-        if not self.result_slots.acquire(blocking=False):
-            raise UpstreamBusy("Tracking 결과를 읽고 있습니다. 잠시 후 다시 시도해 주세요.")
+        self.result_slots.acquire()
         try:
-            resource_pressure.check()
+            resource_pressure.wait_sync()
             result = [project_activity(snapshot) for snapshot in self.store.recent(owner, scope)]
             limits.require_size(result, limits.MAX_SNAPSHOT_BYTES, "recent results")
             return result
@@ -191,24 +194,32 @@ class TrackingManager:
 
     def _reserve(self, run_id):
         with self.lock:
-            if self._active_run is not None:
-                raise UpstreamBusy("Tracking 수집이 진행 중입니다. 수집을 마친 뒤 다시 시도해 주세요.")
-            resource_pressure.check()
-            self._active_run = run_id
             signal = self.controls[run_id] = threading.Event()
             return signal
 
     def _release(self, run_id, reservation):
         with self.lock:
-            if self._active_run == run_id and self.controls.get(run_id) is reservation:
+            if self.controls.get(run_id) is reservation:
                 self.controls.pop(run_id, None)
                 self.workers.pop(run_id, None)
-                self._active_run = None
+                self._pending_runs = deque(item for item in self._pending_runs if item[0] != run_id)
+                if self._active_run == run_id:
+                    self._active_run = None
 
     def _execute(self, run_id):
         signal = self.controls[run_id]
         try:
-            self._work(run_id)
+            with self._collector_lock:
+                while not signal.is_set():
+                    try:
+                        resource_pressure.check()
+                        break
+                    except UpstreamBusy:
+                        time.sleep(.2)
+                if not signal.is_set():
+                    with self.lock:
+                        self._active_run = run_id
+                    self._work(run_id)
         except Exception as exc:
             # Setup (plan/checkpoint loading) precedes _work's collection try.
             # Preserve the latest durable groups and expose an explicit retry.
@@ -223,12 +234,29 @@ class TrackingManager:
         with self.lock:
             if background:
                 context = copy_context()
-                worker = threading.Thread(target=lambda: context.run(self._execute, run_id), daemon=True,
-                                          name="tracking-" + run_id[:8])
-                self.workers[run_id] = worker
-                worker.start()
+                # Accepted durable jobs outlive the HTTP connection that created
+                # them. Their explicit Tracking cancel signal owns cancellation.
+                context.run(request_cancelled.set, None)
+                self._pending_runs.append((run_id, context))
+                if self._runner is None or not self._runner.is_alive():
+                    self._runner = threading.Thread(target=self._drain, daemon=True, name="tracking-collector")
+                    self.workers[run_id] = self._runner
+                    self._runner.start()
+                else:
+                    self.workers[run_id] = self._runner
                 return
         self._execute(run_id)
+
+    def _drain(self):
+        while True:
+            with self.lock:
+                if not self._pending_runs:
+                    self._runner = None
+                    return
+                run_id, context = self._pending_runs.popleft()
+                if run_id not in self.controls:
+                    continue
+            context.run(self._execute, run_id)
 
     def resume(self, run_id, *, background=True, lightweight=False):
         # Inspect status without decoding any raw/source/analysis checkpoint.
@@ -239,7 +267,7 @@ class TrackingManager:
         if snapshot["status"] == "cancelled":
             raise ValueError("취소된 수집은 새 조회로 시작해 주세요.")
         with self.lock:
-            already_active = self._active_run == run_id
+            already_active = run_id in self.controls
             if not already_active:
                 reservation = self._reserve(run_id)
         if already_active:

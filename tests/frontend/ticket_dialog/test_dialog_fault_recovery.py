@@ -21,10 +21,11 @@ def test_secondary_panels_start_in_priority_order_without_an_all_settled_barrier
     assert "await vp;" in load
     assert '"editmeta", "childTypes", "ancestors", "comments", "siblings", "attachments"' in recovery
     assert '"documents", "children", "related"' in recovery
-    assert "DIALOG_PANEL_ORDER.forEach" in load
+    assert "DIALOG_PANEL_ORDER.filter" in load
     assert "_loadDialogPanel(name, key, my, quiet)" in load
     assert "Promise.allSettled" not in load
-    assert load.index("await vp;") < load.index("DIALOG_PANEL_ORDER.forEach") < load.index("this.loadTimeline(key, my)")
+    assert load.index("this._loadDialogPanel('editmeta'") < load.index("const vp = api.ticket")
+    assert load.index("DIALOG_PANEL_ORDER.filter") < load.index("this.loadTimeline(key, my)") < load.index("await vp;")
 
 
 def test_each_panel_preserves_failure_state_and_can_retry_after_auth():

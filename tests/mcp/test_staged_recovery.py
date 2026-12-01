@@ -153,8 +153,7 @@ def test_real_transport_preserves_write_and_response_across_staged_recovery(tmp_
         if scope["path"] == "/mcp/restart":
             return await response(send, worker.request_restart(worker.current.number))
         if scope["path"] != "/mcp/write":
-            calls.append("unexpected")
-            return await response(send, {})
+            return await response(send, {"next": True})
         await lane.run(write)
         response_pending.set()
         while not release_response.is_set():
@@ -186,8 +185,10 @@ def test_real_transport_preserves_write_and_response_across_staged_recovery(tmp_
                         await until(lambda: worker.state == "recovering")
                     assert not pending.done() and worker.restart_count == 0
                     assert not generation.stop.is_set() and all(not lease.disconnected.is_set() for lease in generation.leases)
-                    refused = await http.get("/mcp/next")
-                    assert refused.status_code == 503 and refused.json()["executed"] is False
+                    queued = asyncio.create_task(http.get("/mcp/next"))
+                    await until(lambda: host._queue.waiting == 1)
+                    assert not queued.done()
+                    assert host._queue.active == 1  # Only the accepted write owns admission.
                     assert (await http.get("/ui")).json() == {"alive": True}
                     if trigger == "heartbeat":
                         release_loop.set()
@@ -204,10 +205,73 @@ def test_real_transport_preserves_write_and_response_across_staged_recovery(tmp_
                         assert worker.restart_count == 1
                     else:
                         assert worker.current is generation and worker.restart_count == 0
+                    assert (await asyncio.wait_for(queued, 3)).json() == {"next": True}
                     assert calls == ["committed"]
+                    assert host._queue.active == host._queue.waiting == 0
                 finally:
                     release_loop.set(); release_write.set(); release_response.set()
                     if pending is not None:
                         await pending
 
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("broken_pipe", [False, True])
+def test_final_send_ack_precedes_normal_disconnect_and_restart_waits_for_cleanup(tmp_path, broken_pipe):
+    host = TransportHost([FastAPI()], factory=lambda: [FastAPI()])
+    host.monitor_interval, host.probe_timeout = .01, .05
+    host._worker.diagnostics_directory = tmp_path
+    allow_cleanup = threading.Event()
+    calls = []
+
+    async def handler(scope, receive, send):
+        await receive()  # Start the transport's sole post-body disconnect reader.
+        calls.append("restart")
+        result = host.request_restart(host._worker.current.number)
+        assert result["accepted"] and result["status"] == "queued"
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": json.dumps(result).encode()})
+        while not allow_cleanup.is_set():
+            await asyncio.sleep(.005)
+
+    async def scenario():
+        async with host.lifespan():
+            generation = host._worker.current
+            socket_closed, disconnect_observed = asyncio.Event(), asyncio.Event()
+            consumed = False
+            async def receive():
+                nonlocal consumed
+                if not consumed:
+                    consumed = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await socket_closed.wait()
+                disconnect_observed.set()
+                return {"type": "http.disconnect"}
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    socket_closed.set()
+                    if broken_pipe:
+                        raise BrokenPipeError("final body was not delivered")
+                    # No suspension: a successful return proves final delivery,
+                    # just as ASGITransport's response-complete signal does.
+            pending = asyncio.create_task(host.wrap(handler)({"type": "http"}, receive, send))
+            try:
+                await asyncio.wait_for(disconnect_observed.wait(), 2)
+                await until(lambda: bool(generation.leases))
+                lease, = generation.leases
+                assert lease.response_complete is not broken_pipe
+                assert lease.disconnected.is_set() is broken_pipe
+                assert host._worker.current is generation and host._worker.restart_count == 0
+                assert not pending.done()  # SDK/application teardown still owns the request.
+            finally:
+                allow_cleanup.set()
+            await asyncio.wait_for(pending, 2)
+            if broken_pipe:
+                await asyncio.sleep(.05)
+                assert host._worker.current is generation and host._worker.restart_count == 0
+                assert host._worker._restart_generation is None
+            else:
+                await until(lambda: host._worker.current is not generation and host._worker.state == "healthy")
+                assert host._worker.restart_count == 1
+            assert calls == ["restart"]  # Recovery never replays the request.
     asyncio.run(scenario())

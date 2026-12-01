@@ -12,7 +12,7 @@ import pytest
 from app.infra.request_admission import RequestAdmissionMiddleware
 
 
-def test_business_flood_is_not_queued_and_lightweight_controls_remain_available():
+def test_business_flood_is_queued_and_lightweight_controls_remain_available():
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
         calls = []
@@ -33,17 +33,21 @@ def test_business_flood_is_not_queued_and_lightweight_controls_remain_available(
             assert activity == {"http": 1}
             try:
                 with anyio.fail_after(2):
-                    rejected = await asyncio.gather(*(client.post("/api/write", json={"i": i}) for i in range(100)))
-                    assert all(r.status_code == 429 for r in rejected)
-                    assert all(r.json()["executed"] is False and r.headers["Retry-After"] == "1" for r in rejected)
+                    waiting = [asyncio.create_task(client.get('/api/work')) for _ in range(100)]
+                    await asyncio.sleep(.1)
+                    assert all(not task.done() for task in waiting)
+                    # Writes have their own execution capacity, even when reads stall.
+                    assert (await client.post('/api/write', json={'i': 1})).status_code == 200
                     assert (await client.get("/api/health/live")).status_code == 200
                     assert (await client.post("/api/app/open")).status_code == 200
                     assert (await client.post("/api/app/quit")).status_code == 200
-                assert calls == ["/api/work", "/api/health/live", "/api/app/open", "/api/app/quit"]
+                assert calls == ["/api/work", '/api/write', "/api/health/live", "/api/app/open", "/api/app/quit"]
                 assert activity == {"http": 1}
             finally:
                 release.set()
                 await active
+                with anyio.fail_after(10):
+                    assert all(r.status_code == 200 for r in await asyncio.gather(*waiting))
             assert activity == {"http": 0}
             assert (await client.post("/api/write")).status_code == 200
 
@@ -132,13 +136,16 @@ def test_upload_has_its_own_single_slot_and_cannot_bypass_json_limit():
             active = asyncio.create_task(client.post("/api/ticket/DL-1/attachment", content=b"x" * 20))
             await entered.wait()
             try:
-                assert (await client.post("/api/ticket/DL-2/attachment")).status_code == 429
+                waiting = asyncio.create_task(client.post("/api/ticket/DL-2/attachment"))
+                await asyncio.sleep(.1)
+                assert not waiting.done()
                 assert (await client.post("/api/write", content=b"x" * 9,
                                           headers={"content-type": "multipart/form-data"})).status_code == 413
                 assert (await client.get("/api/data")).status_code == 200
             finally:
                 release.set()
                 assert (await active).status_code == 200
+                assert (await waiting).status_code == 200
     asyncio.run(scenario())
 
 
@@ -188,13 +195,24 @@ def test_header_rejection_does_not_read_body_and_pressure_rejection_is_unexecute
         await gate(scope, forbidden, send)
         assert messages[0]["status"] == 413
 
+        recovered = asyncio.Event()
         def pressure():
-            raise UpstreamBusy("memory budget exhausted")
-        gate = RequestAdmissionMiddleware(forbidden, pressure_check=pressure)
+            if not recovered.is_set():
+                raise UpstreamBusy("memory budget exhausted")
+        async def app(scope, receive, send):
+            await send({'type':'http.response.start','status':200,'headers':[]})
+            await send({'type':'http.response.body','body':b'ok'})
+        async def empty():
+            return {'type':'http.request','body':b'', 'more_body':False}
+        gate = RequestAdmissionMiddleware(app, pressure_check=pressure)
         messages.clear()
-        await gate(scope, forbidden, send)
-        assert messages[0]["status"] == 429
-        assert json.loads(messages[1]["body"])["executed"] is False
+        waiting = asyncio.create_task(gate({**scope,'headers':[]}, empty, send))
+        await asyncio.sleep(.1)
+        assert messages == [] and not waiting.done()
+        recovered.set()
+        with anyio.fail_after(2):
+            await waiting
+        assert messages[0]['status'] == 200
 
     asyncio.run(scenario())
 
@@ -278,12 +296,15 @@ def test_stalled_cancellations_have_separate_capacity_from_liveness_and_data():
             active = [asyncio.create_task(client.post(f"/api/tracking/runs/{i}/cancel")) for i in range(2)]
             await entered.wait()
             try:
-                assert (await client.post("/api/tracking/runs/other/cancel")).status_code == 429
+                waiting = asyncio.create_task(client.post("/api/tracking/runs/other/cancel"))
+                await asyncio.sleep(.1)
+                assert not waiting.done()
                 assert (await client.get("/api/health/live")).status_code == 200
                 assert (await client.get("/api/data")).status_code == 200
             finally:
                 release.set()
                 await asyncio.gather(*active)
+                assert (await waiting).status_code == 200
     asyncio.run(scenario())
 
 
@@ -394,18 +415,19 @@ def test_raw_caller_cancellation_keeps_permit_until_sync_handler_really_finishes
                 await first
             assert activity == {"http": 1}
             try:
-                refused = await client.post("/api/write")
-                assert refused.status_code == 429
-                assert refused.json()["executed"] is False
+                waiting = asyncio.create_task(client.post("/api/write"))
+                await asyncio.sleep(.1)
+                assert not waiting.done()
                 assert calls == ["started"]
             finally:
                 release.set()
+                assert (await waiting).status_code == 200
                 with anyio.fail_after(2):
                     while gate._business:
                         await anyio.sleep(.001)
             assert activity == {"http": 0}
             assert (await client.post("/api/write")).status_code == 200
-            assert calls == ["started", "started"]
+            assert calls == ["started", "started", "started"]
             assert activity == {"http": 0}
 
     asyncio.run(scenario())
@@ -457,7 +479,12 @@ def test_raw_caller_cancellation_cannot_close_spool_while_write_is_running(monke
             with pytest.raises(asyncio.CancelledError):
                 await first
             try:
-                assert (await client.post("/api/write")).status_code == 429
+                waiting = asyncio.create_task(client.post("/api/write"))
+                await asyncio.sleep(.1)
+                assert not waiting.done()
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
                 assert not files[0].closed
             finally:
                 release.set()

@@ -109,6 +109,7 @@ python -m pytest src/tests -q                      # 21 passed
 
 ## History (append-only)
 
+- **2026-12-01** — 요청 수용 정책 개선: UI·HTTP·MCP·SSO·Tracking 과부하 거절을 대기열로 전환, 읽기·쓰기·편집 준비·제어 용량 분리, 같은 SSO 쿠키 컨텍스트에서 비동기 조회·저장 병렬화, 편집 항목의 최신 조회와 히스토리 독립 처리 및 초안 보호, 살아 있는 프로세스의 응답 지연 강제 재시작 기본 비활성화.
 - **2026-11-30** — CI 회귀 검증 정비: Tracking 경량 진행 상태·취소 인터페이스를 테스트에 반영하고 MCP 연결 종료 후 같은 워커의 세션 정리와 후속 도구 조회를 검증.
 - **2026-11-29** — Tracking 장기간 조회: 경량 진행 상태와 전체 결과 분리, 실제 단계별 진행 표시, 누적 수집량·대형 저장 결과 보호, 과부하 시 마지막 체크포인트 보존, 취소·진행 조회 용량 분리, 긴 댓글 미리보기와 상세 근거 페이지 표시.
 - **2026-07-09** — **정리/성능**: 죽은 코드 제거(`_ptotal`, `subsPreview`, ProgressBar marker/`.pbar-mark`, `.mini .tb`, fmt 미사용 export), 스테일 문서 현행화(plan.yaml→wbs_config.yaml, docker/seed/native 폐기 반영). **성능**: local 백엔드 fan-out(epic/vit/workload) **ThreadPool 병렬**(`_pmap`, `supports_parallel`; SSO 순차 폴백), VIT 조립 캐시(`vit_build:`)+코멘트 lazy(리스트에서 미조회), 프론트 **keep-alive**+GET memo(탭 재fetch 제거)+간트 렌더 coalesce.

@@ -17,6 +17,7 @@
 여기서 고정하는 것: **호출이 실제로 실패해 죽은 것으로 확인되면** 성공할 때까지
 needs_login 이 True 를 유지한다(시간으로 풀리지 않는다).
 """
+import asyncio
 import os
 import sys
 import itertools
@@ -533,7 +534,7 @@ def test_sso_running_timeout_waits_for_owner_without_restarting_or_replaying_wri
                 return
             fn, done, box = job
             try:
-                box[0] = fn()
+                box[0] = asyncio.run(fn())
             except BaseException as error:
                 box[1] = error
             finally:

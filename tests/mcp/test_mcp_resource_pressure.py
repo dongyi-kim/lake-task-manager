@@ -1,5 +1,6 @@
-"""Memory refusal precedes MCP authentication and writes; control tools still work."""
-import json
+"""Memory pressure queues business work while control tools retain their capacity."""
+import asyncio
+import threading
 
 import anyio
 from mcp import Client
@@ -8,66 +9,64 @@ import pytest
 from app.infra.resource_pressure import ResourceBusy, resource_pressure
 
 
-@pytest.mark.parametrize("refusal_stage", ["entry", "dispatch"])
-def test_memory_pressure_refuses_work_before_auth_and_keeps_control_tools_available(build_env, monkeypatch, refusal_stage):
+@pytest.mark.parametrize("pressure_stage", ["entry", "dispatch"])
+def test_memory_pressure_waits_before_auth_and_preserves_eventual_write_receipt(build_env, monkeypatch, pressure_stage):
     env = build_env()
     busy = False
+    pause_dispatch = False
+    observed = threading.Event()
     checks = []
     original_auth = env.runtime.authentication.check
-    original_dispatch = env.runtime._work_lane.run
-    refuse_dispatch = refusal_stage == "dispatch"
-
-    async def dispatch(fn):
-        nonlocal busy
-        if refuse_dispatch:
-            busy = True
-        return await original_dispatch(fn)
 
     def pressure():
         if busy:
+            observed.set()
             raise ResourceBusy("simulated memory pressure")
 
     def authentication(*args, **kwargs):
         checks.append(args)
         return original_auth(*args, **kwargs)
 
+    for lane in (env.runtime._work_lane, env.runtime._write_lane):
+        original = lane.run
+        async def dispatch(fn, *, ready=None, original=original):
+            nonlocal busy
+            if pause_dispatch:
+                busy = True
+            return await original(fn, ready=ready)
+        monkeypatch.setattr(lane, "run", dispatch)
     monkeypatch.setattr(resource_pressure, "check", pressure)
     monkeypatch.setattr(env.runtime.authentication, "check", authentication)
-    monkeypatch.setattr(env.runtime._work_lane, "run", dispatch)
-    classified = []
-    env.runtime.classify_error = lambda exc: classified.append(type(exc).__name__)
 
     async def scenario():
-        nonlocal busy, refuse_dispatch
+        nonlocal busy, pause_dispatch
         async with Client(env.runtime.server) as mcp:
             await mcp.list_tools()
             arguments = {"body": {"type": "Task", "summary": "Memory admission receipt",
                                   "clientMutationId": "memory:create:0001"}}
-            for name, body, write in [
-                ("create_task", arguments, True),
-                ("search_issues", {"jql": "project = DL"}, False),
-            ]:
-                busy = refusal_stage == "entry"
-                result = await mcp.call_tool(name, body)
-                assert result.is_error
-                payload = result.structured_content
-                assert payload["ok"] is False
-                assert payload["error"] == {
-                    "code": "resource_pressure", "status": 503,
-                    "message": "simulated memory pressure", "retryable": True,
-                    "needLogin": False, "retryAfterSeconds": 1,
-                    "executed": False, "retryWithSameMutationId": write,
-                }
-                assert json.loads(result.content[0].text) == payload
-            assert checks == [] and env.calls == [] and classified == []
-            for name in ("get_auth_status", "authenticate", "get_mcp_health", "get_content_guide"):
-                assert not (await mcp.call_tool(name, {})).is_error
-            busy = False
-            refuse_dispatch = False
-            created = await mcp.call_tool("create_task", arguments)
+            for name, body in [("create_task", arguments), ("search_issues", {"jql": "project = DL"})]:
+                baseline_calls, baseline_checks = len(env.calls), len(checks)
+                observed.clear()
+                busy = pressure_stage == "entry"
+                pause_dispatch = pressure_stage == "dispatch"
+                pending = asyncio.create_task(mcp.call_tool(name, body))
+                try:
+                    with anyio.fail_after(3):
+                        while not observed.is_set():
+                            await anyio.sleep(.005)
+                    assert not pending.done()
+                    assert len(checks) == baseline_checks and len(env.calls) == baseline_calls
+                    assert env.runtime._work_lane.active_count == env.runtime._write_lane.active_count == 0
+                    with anyio.fail_after(2):
+                        for control in ("get_auth_status", "authenticate", "get_mcp_health", "get_content_guide"):
+                            assert not (await mcp.call_tool(control, {})).is_error
+                    assert not pending.done()
+                finally:
+                    busy = pause_dispatch = False
+                result = await asyncio.wait_for(pending, 5)
+                assert not result.is_error
             repeated = await mcp.call_tool("create_task", arguments)
-            assert not created.is_error
-            assert repeated.structured_content == created.structured_content
+            assert not repeated.is_error
             assert sum(method == "post" and path == "/rest/api/2/issue"
                        for method, path, _ in env.calls) == 1
 

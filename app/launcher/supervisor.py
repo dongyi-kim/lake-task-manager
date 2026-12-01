@@ -169,7 +169,7 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
                    startup_grace=180, interval=5, misses_allowed=3, restart_limit=3,
                    restart_window=600, report=print, record=lambda *args, **kwargs: None,
                    persistent_recovery=False, recovery_control=None, cooldown_initial=30, cooldown_max=300,
-                   unresponsive_grace=120, busy_unresponsive_grace=1870):
+                   unresponsive_grace=120, busy_unresponsive_grace=1870, restart_unresponsive=False):
     """Return 0 on intentional quit, preserving finite recovery unless opted in.
 
     Each replacement gets identical executable/arguments/cwd/environment except for
@@ -177,8 +177,9 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
     Production keeps the parent alive after repeated faults, with capped backoff and
     independent Retry/Quit controls. Injected callers retain the finite retry policy.
     An alive but degraded desktop never loses its server/work just because a
-    native component asks for restart. Unreachable core health must persist for
-    an elapsed grace, extended if the last owned response reported active work.
+    native component asks for restart. By default unreachable health is logged
+    while a live process is preserved; forced replacement is an explicit opt-in.
+    A confirmed process exit still triggers the owned recovery path.
     """
     probe = probe or probe_worker_health
     restarts = deque()
@@ -296,7 +297,7 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
                             emit("worker_waiting", workerPid=worker.pid, reason="health_unreachable",
                                  delaySeconds=busy_unresponsive_grace if last_busy else unresponsive_grace)
                         grace = max(unresponsive_grace, busy_unresponsive_grace) if last_busy else unresponsive_grace
-                        if misses >= misses_allowed and clock() - unresponsive_since >= grace:
+                        if restart_unresponsive and misses >= misses_allowed and clock() - unresponsive_since >= grace:
                             reason = "worker stopped responding"
                             break
                     wait_for(interval)
