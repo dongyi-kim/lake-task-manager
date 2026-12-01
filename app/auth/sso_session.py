@@ -26,12 +26,14 @@ import sys
 import time as _time
 import weakref
 from contextlib import AsyncExitStack, contextmanager, asynccontextmanager
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 from app.infra.work_queue import request_cancelled
 
 # 같은 [auth] 메시지를 초당 여러 번 찍지 않게 — prod 는 상류가 단일 큐라 같은 401 이 연달아 온다.
 _auth_seen = {}
+_job_context = ContextVar("ltm_sso_job_context", default=None)
 
 
 def _auth_log(msg):
@@ -122,7 +124,8 @@ class SsoSessionProvider(AuthProvider):
     """Sync facade over one async Playwright owner and shared cookie jar.
 
     Three ordinary reads, one interactive read and one serialized mutation may
-    overlap. Renewal and snapshots drain every lane before changing context.
+    overlap. Authentication maintenance is serialized with writes, independently
+    of slow reads. Jobs pin a cookie-context generation through completion.
     """
 
     supports_parallel = True
@@ -160,6 +163,7 @@ class SsoSessionProvider(AuthProvider):
         self._broken_reason = ""
         self._start_error = None
         # One store belongs to one JiraClient and already combines Jira,
+        self._context_users = {}
         # Confluence and Bitbucket cookies in the same provider. Keep at most one
         # replacement beside a stuck old owner, without coupling independent
         # clients/stores. A constructor timeout must keep owning its slot too.
@@ -184,6 +188,23 @@ class SsoSessionProvider(AuthProvider):
             raise self._start_error
 
     def _owner(self):
+    @property
+    def _context(self):
+        captured = _job_context.get()
+        return captured[1] if captured is not None and captured[0] is self else self._active_context
+
+    @_context.setter
+    def _context(self, value):
+        self._active_context = value
+
+    async def _close_retired_context(self, context):
+        try:
+            await asyncio.wait_for(_await(context.close()), timeout=5)
+        except Exception:
+            # A failed native cleanup retains this owner's browser permit. Retire
+            # the owner rather than leaking a new context at every renewal.
+            self._mark_broken("SSO 이전 인증 컨텍스트를 정리하지 못했습니다.")
+
         async def run():
             try:
                 await self._loop()
@@ -241,6 +262,9 @@ class SsoSessionProvider(AuthProvider):
                 with self._jobs.mutex:
                     candidates = sorted(self._jobs.queue)
                     if priority_burst >= 8 and candidates:
+                    maintenance_waiting = any(item[2] is not None and
+                        getattr(item[2][0], "_sso_lane", "exclusive") == "maintenance"
+                        for item in candidates)
                         oldest = min(candidates, key=lambda item: item[1])
                         candidates.remove(oldest)
                         candidates.insert(0, oldest)
@@ -257,12 +281,18 @@ class SsoSessionProvider(AuthProvider):
                         if "exclusive" in running.values():
                             break
                         if lane == "read" and list(running.values()).count("read") >= self.MAX_PARALLEL_READS:
+                        if lane == "maintenance" and any(
+                                value in ("write", "maintenance") for value in running.values()):
                             continue
-                        if lane == "write" and "write" in running.values():
+                            continue
+                        if lane == "write" and (maintenance_waiting or any(
+                                value in ("write", "maintenance") for value in running.values())):
                             continue
                         if lane == "interactive" and "interactive" in running.values():
                             continue
                         selected = item
+                        if lane == "probe" and "probe" in running.values():
+                            continue
                         break
                     if selected is not None:
                         self._jobs.queue.remove(selected)
@@ -419,6 +449,12 @@ class SsoSessionProvider(AuthProvider):
                 job_state["started_at"] = _time.monotonic()
             _execution_started()
             try:
+            context = getattr(self, "_active_context", None)
+            token = _job_context.set((self, context))
+            users = getattr(self, "_context_users", None)
+            if users is None:
+                users = self._context_users = {}
+            users[id(context)] = users.get(id(context), 0) + 1
                 # Rebuild through JiraClient, after retiring this owner. Never
                 # replace a browser underneath a concurrent dispatched mutation.
                 if not self._browser.is_connected():
@@ -450,6 +486,12 @@ class SsoSessionProvider(AuthProvider):
                 raise
             finally:
                 with job_lock:
+                _job_context.reset(token)
+                users[id(context)] -= 1
+                if not users[id(context)]:
+                    del users[id(context)]
+                    if context is not None and context is not self._active_context:
+                        await self._close_retired_context(context)
                     job_state["finished"] = True
                     timer = job_state["settling_timer"]
                     if timer is not None:
@@ -688,6 +730,8 @@ class SsoSessionProvider(AuthProvider):
             priority = upstream_priority()      # 백그라운드 갱신은 사용자 요청 뒤로
         lane = "interactive" if priority <= PRIO_WRITE else "read"
         return self._submit(lambda: self._fetch(path, params, False, quiet=quiet), priority, lane=lane)
+        if urlsplit(path).path.rstrip("/").endswith("/rest/api/2/myself"):
+            lane = "probe"
 
     async def _xsrf_cookie(self, url):
         """이 도메인의 XSRF 토큰 쿠키 값(없으면 None). 멀티파트는 이 값을 쿼리로도 보내야 한다."""
@@ -959,7 +1003,7 @@ class SsoSessionProvider(AuthProvider):
                 raise UpstreamUnavailable("SSO provider가 교체되어 세션 상태 저장을 건너뜁니다.")
             return await _async_login_state(self._context)
 
-        return self._submit(capture, PRIO_BACKGROUND)
+        return self._submit(capture, PRIO_BACKGROUND, lane="maintenance")
 
     def renew_silent(self, targets, save_cb=None):
         """**창을 띄우지 않고** 세션을 되살린다 — 리다이렉트만으로 끝나는 흔한 경우를 위해서다.
@@ -976,42 +1020,60 @@ class SsoSessionProvider(AuthProvider):
         save_cb(state) 로 넘긴다(디스크 저장은 호출부 몫). 반환: 새로 인증된 게 있으면 True.
         """
         async def do():
-            page = await _await(self._context.new_page())          # headless → 화면에 안 뜬다
-            observe_login_page(page)
+            original = self._context
+            candidate = page = None
             renewed = False
             try:
                 for base, paths in (targets or []):
                     b = (base or "").rstrip("/")
                     if not b:
                         continue
-                    if (await _async_service_probe(self._context, b, paths))[0]:
+                    target = candidate or original
+                    if (await _async_service_probe(target, b, paths))[0]:
                         renewed = True               # 앱 창만 오래된 쿠키를 가진 경우에도 성공
                         continue                     # 이미 살아 있으면 건드리지 않는다
                     try:
                         await _await(page.goto(b, wait_until="domcontentloaded", timeout=10000))
+                    if candidate is None:
+                        state = await _async_login_state(original)
+                        options = {"storage_state": {"cookies": state["cookies"], "origins": state.get("origins", [])}}
+                        if self._ua:
+                            options["user_agent"] = self._ua
+                        candidate = await _await(self._browser.new_context(**options))
+                        candidate._ltm_auth_origins = set(state.get("authOrigins", []))
+                        page = await _await(candidate.new_page())
+                        observe_login_page(page)
                         try:
                             await _await(page.wait_for_load_state("networkidle", timeout=2000))
                         except Exception:
                             pass                     # 아이들 안 돼도 아래 프로브로 판정
                     except Exception:
                         continue
-                    if (await _async_service_probe(self._context, b, paths))[0]:
+                    if (await _async_service_probe(candidate, b, paths))[0]:
                         renewed = True
             finally:
-                try:
-                    await _await(page.close())
-                except Exception:
-                    pass
+                if page is not None:
+                    try:
+                        await _await(page.close())
+                    except Exception:
+                        pass
+                if candidate is not None:
+                    if renewed:
+                        # New jobs use the verified jar. In-flight reads keep
+                        # their original context and cannot roll its cookies back.
+                        self._context = candidate
+                    elif candidate is not original:
+                        await self._close_retired_context(candidate)
             if renewed and save_cb:
                 try:
-                    save_cb(await _async_login_state(self._context))
+                    save_cb(await _async_login_state(candidate or original))
                 except Exception:
                     pass
             return renewed
 
         # 주기 유지 작업은 사용자 읽기/쓰기를 앞지르지 않는다. 명시적 로그인만 호출자가
         # write_upstream을 사용하고, 백그라운드 coordinator는 background_upstream을 쓴다.
-        return self._submit(do, upstream_priority(), execution_timeout=self.RENEW_TIMEOUT)
+        return self._submit(do, upstream_priority(), execution_timeout=self.RENEW_TIMEOUT, lane="maintenance")
 
     def close(self):
         """퇴역은 즉시 반환한다. 멎은 Playwright 호출 때문에 로그인/종료까지 멎으면 안 된다."""

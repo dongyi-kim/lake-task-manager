@@ -140,10 +140,10 @@ def test_queued_background_timeout_does_not_retire_busy_provider():
 def test_silent_renewal_respects_background_priority():
     p = object.__new__(SsoSessionProvider)
     captured = []
-    p._submit = lambda fn, priority, *, execution_timeout: captured.append((priority, execution_timeout))
+    p._submit = lambda fn, priority, *, execution_timeout, lane: captured.append((priority, execution_timeout, lane))
     with background_upstream():
         p.renew_silent([])
-    assert captured == [(PRIO_BACKGROUND, p.RENEW_TIMEOUT)]
+    assert captured == [(PRIO_BACKGROUND, p.RENEW_TIMEOUT, "maintenance")]
     assert 0 < p.RENEW_TIMEOUT < p.JOB_TIMEOUT
 
 

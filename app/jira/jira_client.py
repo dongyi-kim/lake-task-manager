@@ -742,7 +742,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
     #: UI가 캐시만 읽거나 창을 닫아 놓아도 Jira 포함 세션을 확인한다.
     KEEPALIVE_EVERY = 240
 
-    def _renew_service(self, name):
+    def _renew_service(self, name, *, force=False):
         """세션이 죽은 서비스(예: Confluence)를 **창 없이** 다시 인증 시도(prod SSO 전용). 성공 시 True.
 
         Jira 와 Confluence 는 도메인이 달라 SSO 쿠키·세션이 **따로** 만료된다 — Jira 는 살아 있어도
@@ -762,7 +762,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
             lock = self._renew_locks.setdefault(key, threading.Lock())
         with lock:
             now = time.monotonic()
-            if key in self._renew_at and now - self._renew_at[key] < self.RENEW_THROTTLE_SEC:
+            if not force and key in self._renew_at and now - self._renew_at[key] < self.RENEW_THROTTLE_SEC:
                 return self._renew_results.get(key, False)
             provider = self.provider
             generation = self._provider_generation

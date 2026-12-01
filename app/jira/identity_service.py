@@ -380,7 +380,13 @@ class JiraIdentityMixin:
                 self._auth_maintenance["state"] = "renewing"
                 try:
                     with background_upstream():
-                        self._renew_service("Jira")
+                        # A fresh expired probe supersedes an earlier successful
+                        # renewal. Keep negative-result throttling and the shared
+                        # auth gate, rather than replaying that old success.
+                        if getattr(self, "_renew_results", {}).get("jira") is True:
+                            self._renew_service("Jira", force=True)
+                        else:
+                            self._renew_service("Jira")
                 except UpstreamBusy:
                     raise
                 except Exception:
