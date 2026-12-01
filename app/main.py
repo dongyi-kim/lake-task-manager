@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.auth.base import (MutationOutcomeUnknown, PermissionDenied, QueryStateChanged, RequestCancelled, SessionExpired, UpstreamBusy,
-                           UpstreamUnavailable)
+                           UpstreamUnavailable, UpstreamResponseTooLarge)
 from app.auth.sso_session import active_sso_executions
 from app.infra.cache import Cache, CacheReadPolicyError
 from app.infra.cache_policy import CachePolicy, CacheHeadersMiddleware
@@ -355,6 +355,12 @@ def _on_permission_denied(request: Request, exc: PermissionDenied):
         status_code=403,
         content={"error": "이 Jira 항목을 볼 권한이 없습니다.",
                  "permissionDenied": True, "needLogin": False})
+
+
+@app.exception_handler(UpstreamResponseTooLarge)
+def _on_source_response_too_large(request: Request, exc: UpstreamResponseTooLarge):
+    from app.auth.response_body import error_payload
+    return JSONResponse(status_code=413, content=error_payload(exc))
 
 
 @app.exception_handler(MutationOutcomeUnknown)

@@ -14,7 +14,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field, ValidationError
 from starlette.routing import Route
 
-from app.auth.base import MutationOutcomeUnknown, MutationPreflightUnavailable, PermissionDenied, QueryStateChanged, RequestCancelled, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable
+from app.auth.base import MutationOutcomeUnknown, MutationPreflightUnavailable, PermissionDenied, QueryStateChanged, RequestCancelled, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable, UpstreamResponseTooLarge
 from app.local_mcp.read_tools import register_reads
 from app.local_mcp.evidence_tools import register_evidence
 from app.local_mcp.hierarchy_tools import register_hierarchy
@@ -222,6 +222,9 @@ class LocalMcpRuntime:
     def _error(self, exc):
         if isinstance(exc, RequestCancelled):
             return {"code": "request_cancelled", "status": 499, "message": "요청이 취소되었습니다.",
+        if isinstance(exc, UpstreamResponseTooLarge):
+            from app.auth.response_body import error_payload
+            return error_payload(exc)
                     "retryable": False, "needLogin": False}
         if isinstance(exc, response_budget.ResponseTooLarge):
             return response_budget.error_payload(exc)

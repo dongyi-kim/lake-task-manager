@@ -5,7 +5,7 @@ import asyncio
 import inspect
 import json
 
-from app.auth.base import PermissionDenied, SessionExpired
+from app.auth.base import PermissionDenied, SessionExpired, UpstreamUnavailable
 from app.auth.sso_session import SsoSessionProvider
 
 
@@ -24,6 +24,9 @@ class _Response:
             raise ValueError("not json")
         return self._json_body
 
+    def body(self):
+        return json.dumps(self._json_body).encode() if self._json_body is not None else self._body.encode()
+
 
 class _Request:
     def __init__(self, *responses):
@@ -41,6 +44,17 @@ def _provider(*responses):
     request = _Request(*responses)
     provider._context = type("_Context", (), {"request": request})()
     return provider, request
+
+
+@pytest.mark.parametrize("kind", ["json", "text", "bytes"])
+def test_rate_limit_is_transport_failure_not_ticket_data_or_logout(kind):
+    response = _Response(429, body="rate limited", json_body={"errorMessages": ["rate limited"]})
+    response.body = lambda: b"rate limited"
+    provider, request = _provider(response)
+    with pytest.raises(UpstreamUnavailable):
+        asyncio.run(provider._fetch_bytes("/rest/api/2/issue/DL-42", {}) if kind == "bytes" else
+                    provider._fetch("/rest/api/2/issue/DL-42", {}, kind == "text"))
+    assert len(request.calls) == 1, "rate limiting does not require an identity probe"
 
 
 def test_issue_403_is_permission_failure_only_when_myself_proves_session_alive():

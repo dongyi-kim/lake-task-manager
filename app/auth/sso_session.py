@@ -70,6 +70,7 @@ from .base import (AuthProvider, LoginRequired, PendingUpstreamOperation,
                    PermissionDenied, RequestCancelled, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable,
                    WRITE_HEADERS, PRIO_BACKGROUND, PRIO_WRITE, upstream_priority)
 from .sso_navigation import login_state, observe_login_page
+from app.auth import response_body
 
 
 def _launch(p, headless):
@@ -162,8 +163,8 @@ class SsoSessionProvider(AuthProvider):
         self._settling_timer = None
         self._broken_reason = ""
         self._start_error = None
-        # One store belongs to one JiraClient and already combines Jira,
         self._context_users = {}
+        # One store belongs to one JiraClient and already combines Jira,
         # Confluence and Bitbucket cookies in the same provider. Keep at most one
         # replacement beside a stuck old owner, without coupling independent
         # clients/stores. A constructor timeout must keep owning its slot too.
@@ -187,7 +188,6 @@ class SsoSessionProvider(AuthProvider):
         if self._start_error is not None:
             raise self._start_error
 
-    def _owner(self):
     @property
     def _context(self):
         captured = _job_context.get()
@@ -205,6 +205,7 @@ class SsoSessionProvider(AuthProvider):
             # the owner rather than leaking a new context at every renewal.
             self._mark_broken("SSO 이전 인증 컨텍스트를 정리하지 못했습니다.")
 
+    def _owner(self):
         async def run():
             try:
                 await self._loop()
@@ -261,10 +262,10 @@ class SsoSessionProvider(AuthProvider):
                 selected = None
                 with self._jobs.mutex:
                     candidates = sorted(self._jobs.queue)
-                    if priority_burst >= 8 and candidates:
                     maintenance_waiting = any(item[2] is not None and
                         getattr(item[2][0], "_sso_lane", "exclusive") == "maintenance"
                         for item in candidates)
+                    if priority_burst >= 8 and candidates:
                         oldest = min(candidates, key=lambda item: item[1])
                         candidates.remove(oldest)
                         candidates.insert(0, oldest)
@@ -280,19 +281,19 @@ class SsoSessionProvider(AuthProvider):
                             break  # Drain running work before renewal/snapshot/relaunch.
                         if "exclusive" in running.values():
                             break
-                        if lane == "read" and list(running.values()).count("read") >= self.MAX_PARALLEL_READS:
                         if lane == "maintenance" and any(
                                 value in ("write", "maintenance") for value in running.values()):
                             continue
+                        if lane == "read" and list(running.values()).count("read") >= self.MAX_PARALLEL_READS:
                             continue
                         if lane == "write" and (maintenance_waiting or any(
                                 value in ("write", "maintenance") for value in running.values())):
                             continue
                         if lane == "interactive" and "interactive" in running.values():
                             continue
-                        selected = item
                         if lane == "probe" and "probe" in running.values():
                             continue
+                        selected = item
                         break
                     if selected is not None:
                         self._jobs.queue.remove(selected)
@@ -448,13 +449,13 @@ class SsoSessionProvider(AuthProvider):
                 job_state["started"] = True
                 job_state["started_at"] = _time.monotonic()
             _execution_started()
-            try:
             context = getattr(self, "_active_context", None)
             token = _job_context.set((self, context))
             users = getattr(self, "_context_users", None)
             if users is None:
                 users = self._context_users = {}
             users[id(context)] = users.get(id(context), 0) + 1
+            try:
                 # Rebuild through JiraClient, after retiring this owner. Never
                 # replace a browser underneath a concurrent dispatched mutation.
                 if not self._browser.is_connected():
@@ -485,13 +486,13 @@ class SsoSessionProvider(AuthProvider):
                         self._mark_broken("SSO 브라우저 연결이 종료되었습니다.")
                 raise
             finally:
-                with job_lock:
                 _job_context.reset(token)
                 users[id(context)] -= 1
                 if not users[id(context)]:
                     del users[id(context)]
                     if context is not None and context is not self._active_context:
                         await self._close_retired_context(context)
+                with job_lock:
                     job_state["finished"] = True
                     timer = job_state["settling_timer"]
                     if timer is not None:
@@ -595,7 +596,7 @@ class SsoSessionProvider(AuthProvider):
     @staticmethod
     async def _response_text(resp):
         try:
-            return await _await(resp.text()) or ""
+            return await response_body.read_text(resp, response_body.DIAGNOSTIC_BYTES)
         except Exception:
             return ""
 
@@ -674,7 +675,7 @@ class SsoSessionProvider(AuthProvider):
             if probe.status != 200:
                 return None
             try:
-                raw = await _await(probe.json())
+                raw = await response_body.read_json(probe, response_body.IDENTITY_BYTES)
             except Exception:
                 return None
             if not isinstance(raw, dict):
@@ -721,17 +722,17 @@ class SsoSessionProvider(AuthProvider):
                 url, params=params or {}, timeout=self.REQUEST_TIMEOUT_MS)) as resp:
             if resp.status in (401, 403):
                 await self._raise_read_access_error(resp, path, url, quiet=quiet)
-            if resp.status >= 500:
+            if resp.status == 429 or resp.status >= 500:
                 raise UpstreamUnavailable(f"HTTP {resp.status} on {path} — Jira 서버 응답 오류")
-            return await _await(resp.text()) if as_text else await _await(resp.json())
+            return await response_body.read_text(resp) if as_text else await response_body.read_json(resp)
 
     def get_json(self, path, params=None, priority=None, quiet=False):
         if priority is None:
             priority = upstream_priority()      # 백그라운드 갱신은 사용자 요청 뒤로
         lane = "interactive" if priority <= PRIO_WRITE else "read"
-        return self._submit(lambda: self._fetch(path, params, False, quiet=quiet), priority, lane=lane)
         if urlsplit(path).path.rstrip("/").endswith("/rest/api/2/myself"):
             lane = "probe"
+        return self._submit(lambda: self._fetch(path, params, False, quiet=quiet), priority, lane=lane)
 
     async def _xsrf_cookie(self, url):
         """이 도메인의 XSRF 토큰 쿠키 값(없으면 None). 멀티파트는 이 값을 쿼리로도 보내야 한다."""
@@ -788,7 +789,7 @@ class SsoSessionProvider(AuthProvider):
                 #   첨부 업로드의 401 은 XSRF 거절일 때도 있어(Jira 는 이유를 본문에 적는다)
                 #   화면에는 '401 저장 실패' 만 뜨고 진짜 이유는 아무 데도 안 남았다.
                 try:
-                    body = await _await(resp.text())
+                    body = await response_body.read_text(resp, response_body.DIAGNOSTIC_BYTES)
                 except Exception:
                     body = ""
                 hdrs = ""
@@ -814,8 +815,8 @@ class SsoSessionProvider(AuthProvider):
             if not want_json:
                 return resp.status
             try:
-                return await _await(resp.json())
-            except Exception:
+                return await response_body.read_json(resp)
+            except (ValueError, UnicodeError):
                 return {}                                    # 204 No Content 등
 
     # 쓰기는 **무조건 큐 맨 앞**이다. 읽기가 앞에 쌓여 있으면 그만큼 늦어지고, 늦어지다
@@ -873,7 +874,7 @@ class SsoSessionProvider(AuthProvider):
                 #   첨부 업로드의 401 은 XSRF 거절일 때도 있어(Jira 는 이유를 본문에 적는다)
                 #   화면에는 '401 저장 실패' 만 뜨고 진짜 이유는 아무 데도 안 남았다.
                 try:
-                    body = await _await(resp.text())
+                    body = await response_body.read_text(resp, response_body.DIAGNOSTIC_BYTES)
                 except Exception:
                     body = ""
                 hdrs = ""
@@ -894,8 +895,8 @@ class SsoSessionProvider(AuthProvider):
                         f"HTTP {resp.status} on {path} — {(body or 'Jira 서버 응답 오류')[:200]}")
                 raise UpstreamError(resp.status, path, body)
             try:
-                return await _await(resp.json())
-            except Exception:
+                return await response_body.read_json(resp)
+            except (ValueError, UnicodeError):
                 return {}
 
     @staticmethod
@@ -929,7 +930,8 @@ class SsoSessionProvider(AuthProvider):
                             self.base + "/rest/api/2/myself", timeout=self.AUTH_PROBE_TIMEOUT_MS,
                             max_redirects=0, max_retries=0)) as response:
                         return identity_response(response.status,
-                                                 await _await(response.json()) if response.status == 200 else None)
+                                                 await response_body.read_json(response, response_body.IDENTITY_BYTES)
+                                                 if response.status == 200 else None)
                 except Exception:
                     return None
 
@@ -961,9 +963,9 @@ class SsoSessionProvider(AuthProvider):
                 url, params=params or {}, timeout=self.REQUEST_TIMEOUT_MS)) as resp:
             if resp.status in (401, 403):
                 await self._raise_read_access_error(resp, path, url, label="GET(bytes)")
-            if resp.status >= 500:
+            if resp.status == 429 or resp.status >= 500:
                 raise UpstreamUnavailable(f"HTTP {resp.status} on {path} — Jira 서버 응답 오류")
-            return await _await(resp.body()), resp.headers.get("content-type")
+            return await response_body.read_bytes(resp), resp.headers.get("content-type")
 
     def _diag_write(self, url):
         """[dev 진단] 이 URL 에 대해 실제로 보낼 XSRF 헤더 + 그 도메인 쿠키 이름들.
@@ -1032,8 +1034,6 @@ class SsoSessionProvider(AuthProvider):
                     if (await _async_service_probe(target, b, paths))[0]:
                         renewed = True               # 앱 창만 오래된 쿠키를 가진 경우에도 성공
                         continue                     # 이미 살아 있으면 건드리지 않는다
-                    try:
-                        await _await(page.goto(b, wait_until="domcontentloaded", timeout=10000))
                     if candidate is None:
                         state = await _async_login_state(original)
                         options = {"storage_state": {"cookies": state["cookies"], "origins": state.get("origins", [])}}
@@ -1043,6 +1043,8 @@ class SsoSessionProvider(AuthProvider):
                         candidate._ltm_auth_origins = set(state.get("authOrigins", []))
                         page = await _await(candidate.new_page())
                         observe_login_page(page)
+                    try:
+                        await _await(page.goto(b, wait_until="domcontentloaded", timeout=10000))
                         try:
                             await _await(page.wait_for_load_state("networkidle", timeout=2000))
                         except Exception:
@@ -1090,7 +1092,8 @@ async def _async_service_probe(context, base, paths):
     for path in paths:
         try:
             async with _async_response_body(context.request.get(base.rstrip("/") + path, timeout=5000)) as response:
-                if response.status == 200 and _extract_user(await _await(response.json())):
+                if response.status == 200 and _extract_user(
+                        await response_body.read_json(response, response_body.IDENTITY_BYTES)):
                     return True, "인증됨"
                 last = "HTTP %s" % response.status
         except Exception:
@@ -1118,7 +1121,8 @@ def service_probe(context, base, paths):
             st = resp.status
             if st == 200:
                 try:
-                    body = resp.json()
+                    import json
+                    body = json.loads(response_body.read_bytes_sync(resp, response_body.IDENTITY_BYTES))
                 except Exception:
                     last = f"{path}: 200(로그인 페이지 HTML=미인증)"
                     continue
@@ -1159,7 +1163,8 @@ def _authed(context, base):
     try:
         with _response_body(context.request.get(base + "/rest/api/2/myself")) as resp:
             if resp.status == 200:
-                body = resp.json()
+                import json
+                body = json.loads(response_body.read_bytes_sync(resp, response_body.IDENTITY_BYTES))
                 name = body.get("name") or body.get("key")
                 return bool(name) and name != "anonymous"
     except Exception:
