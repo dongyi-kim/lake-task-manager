@@ -307,6 +307,28 @@ class RuntimeMonitor:
         self.last[name] = self.clock()
 
 
+class RuntimeSession:
+    """Compact durable last-seen evidence; only the existing monitor thread writes it."""
+    def __init__(self, log, revision="", *, interval=15, clock=time.monotonic):
+        self.log, self.revision, self.interval, self.clock = log, revision, interval, clock
+        self.started, self.last = clock(), None
+
+    def start(self):
+        self.log.record("worker_started", revision=self.revision)
+        self.checkpoint()
+
+    def checkpoint(self):
+        now = self.clock()
+        if self.last is None or now - self.last >= self.interval:
+            self.log.record("worker_checkpoint", uptimeSeconds=round(now - self.started, 2),
+                            resources=resource_context())
+            self.last = now
+
+    def close(self):
+        self.log.record("worker_stopped")
+        self.log.close()
+
+
 def install_runtime_monitor(app, *, directory, mcp_host, components, revision=""):
     previous = app.router.lifespan_context
 
@@ -321,18 +343,19 @@ def install_runtime_monitor(app, *, directory, mcp_host, components, revision=""
                 stop = threading.Event()
 
                 def observe():
-                    log.record("worker_started", revision=revision)
+                    session = RuntimeSession(log, revision)
+                    session.start()
                     try:
                         while not stop.wait(1):
                             try:
                                 for event in mcp_host.drain_events():
                                     log.record(event["event"], **{name: value for name, value in event.items() if name != "event"})
                                 monitor.sample()
+                                session.checkpoint()
                             except Exception:
                                 log.record("monitor_sample_failed")
                     finally:
-                        log.record("worker_stopped")
-                        log.close()
+                        session.close()
 
                 thread = threading.Thread(target=observe, name="ltm-runtime-monitor", daemon=True)
                 thread.start()

@@ -6,6 +6,9 @@
 - **work_queue.py** — 실행량만 제한하는 취소 가능 우선순위/FIFO 대기열과 요청 취소 컨텍스트. 대기 항목은 스레드나 본문 파서를 점유하지 않는다.
 - **request_admission.py** — 조회·편집 준비·저장·인증·제어·첨부 실행 용량 분리, 디스크 본문 스풀, 대기·실행 취소 구분.
 - **process_identity.py** — Windows base Python 이미지·런타임 DLL을 `LakeTaskManager.exe`/`LakeTaskManagerDev.exe`로 준비하고 앱 시작 전에 해당 프로세스로 교체.
+- **runtime_diagnostics.py** — 본문·인증 정보 없는 오류·응답 지연 기록과 15초 주기 실행 확인 기록. 다음 실행에서 종료 기록 누락을 확인할 수 있게 한다.
+- **runtime_log_reader.py** — 허용된 로컬 로그만 크기 제한·파일 검증·정보 마스킹을 거쳐 읽는다.
+- **runtime_incidents.py** — 종료 코드·네이티브 오류·종료 기록 누락을 구분하고, 선택 시각 전 5분·후 2분의 보관된 기록을 제한된 크기로 모은다.
 - **cache.py** — SQLite TTL 캐시. **2단계 TTL**(outdated/dead)로 오프라인·SSO 만료에도 화면을 지키고,
   `get_or_set`(폴백) · `get_or_set_swr`(stale-while-revalidate) · exact-key 묶음 무효화 · TTL prefix
   index 조회 · 주기 purge · snapshot(시계열) · recent(최근 열람) 제공.
