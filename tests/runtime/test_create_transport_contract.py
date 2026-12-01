@@ -4,6 +4,8 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import asyncio
+import inspect
 
 from app.auth import issue_create
 from app.auth.base import UpstreamError
@@ -17,7 +19,9 @@ from app.auth.sso_session import SsoSessionProvider
 def test_all_transports_reject_reporter_presence_before_any_request(provider_class, value):
     provider = object.__new__(provider_class)  # No session/client: any attempted I/O would fail.
     with pytest.raises(ValueError, match="reporter"):
-        provider._write("post", "/rest/api/2/issue", {"fields": {"reporter": value}}, {})
+        result = provider._write("post", "/rest/api/2/issue", {"fields": {"reporter": value}}, {})
+        if inspect.isawaitable(result):
+            asyncio.run(result)
 
 
 def test_guard_covers_context_path_and_update_section_but_allows_existing_issue_edit():
@@ -41,7 +45,7 @@ def test_sso_create_failure_logs_field_names_and_revision_without_values(caplog,
     monkeypatch.setattr(issue_create, "_revision", lambda: "test-revision")
     payload = {"fields": {"summary": secret, "description": secret, "assignee": {"name": secret}}}
     with pytest.raises(UpstreamError) as caught:
-        provider._write("post", "/rest/api/2/issue", payload, {})
+        asyncio.run(provider._write("post", "/rest/api/2/issue", payload, {}))
     assert caught.value.status == 400 and len(calls) == 1
     assert "reporter" not in calls[0]["fields"]
     assert "test-revision" in caplog.text and "reporter_present=False" in caplog.text

@@ -1,4 +1,4 @@
-"""Serial SSO load shedding without a real browser, Jira or network."""
+"""Queued SSO execution without a real browser, Jira or network."""
 import sys
 import threading
 import time
@@ -8,7 +8,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from app.auth.base import PRIO_BACKGROUND, PRIO_USER, PRIO_WRITE, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable
+from app.auth.base import PRIO_BACKGROUND, PRIO_USER, PRIO_WRITE, RequestCancelled, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable
+from app.infra.work_queue import request_cancelled
 from app.auth.sso_session import SsoSessionProvider, active_sso_executions
 
 
@@ -46,9 +47,9 @@ def provider(monkeypatch):
     browser = SimpleNamespace(
         new_context=lambda **_: object(), is_connected=lambda: True, close=lambda: None)
     driver = SimpleNamespace(stop=lambda: None)
-    sync_api = ModuleType("playwright.sync_api")
-    sync_api.sync_playwright = lambda: SimpleNamespace(start=lambda: driver)
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    sync_api = ModuleType("playwright.async_api")
+    sync_api.async_playwright = lambda: SimpleNamespace(start=lambda: driver)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", sync_api)
     monkeypatch.setattr("app.auth.sso_session._launch", lambda *_args, **_kwargs: browser)
     store = SimpleNamespace(any_exists=lambda: True, merged=lambda: {"cookies": [], "origins": []})
     result = SsoSessionProvider("https://jira.example", store)
@@ -61,7 +62,6 @@ def test_hung_retired_owners_bound_replacement_until_real_disposal(provider, mon
     first_entered, second_entered, release = threading.Event(), threading.Event(), threading.Event()
     store = provider._store
     second = None
-    calls = []
     def hold(entered):
         entered.set()
         assert release.wait(5)
@@ -81,15 +81,20 @@ def test_hung_retired_owners_bound_replacement_until_real_disposal(provider, mon
         independent.close()
         independent._thread.join(timeout=1)
         assert not independent._thread.is_alive()
-        monkeypatch.setattr("app.auth.sso_session._launch", lambda *_args, **_kwargs: calls.append("spawned"))
-        with pytest.raises(UpstreamBusy):
-            SsoSessionProvider("https://jira.example", store)
-        assert calls == []
+        third_done, third_result, third_thread = _call(
+            lambda: SsoSessionProvider("https://jira.example", store))
+        assert not third_done.wait(.1), "replacement must wait for actual owner cleanup"
+        assert provider._thread.is_alive()
     finally:
         release.set()
         provider._thread.join(timeout=2)
         if second is not None:
             second._thread.join(timeout=2)
+    assert third_done.wait(1)
+    third_thread.join(timeout=1)
+    third = third_result["value"]
+    third.close()
+    third._thread.join(timeout=1)
     assert not provider._thread.is_alive() and not second._thread.is_alive()
     # Only completed owner disposal reopens construction.
     with monkeypatch.context() as patch:
@@ -129,7 +134,7 @@ def test_expired_queued_job_never_runs_or_retires_active_upload(provider, priori
     assert ran == []
 
 
-def test_full_queue_refuses_immediately_then_accepts_work_after_drain(provider):
+def test_burst_above_old_queue_limit_is_accepted_and_eventually_completes(provider):
     started, release = threading.Event(), threading.Event()
 
     def hold_owner():
@@ -138,20 +143,19 @@ def test_full_queue_refuses_immediately_then_accepts_work_after_drain(provider):
 
     owner_done, _, _ = _call(lambda: provider._submit(hold_owner, wait=4))
     assert started.wait(1)
-    calls = [_call(lambda: provider._submit(lambda: "queued", wait=4))
-             for _ in range(provider.MAX_QUEUED_JOBS)]
-    _queued(provider, provider.MAX_QUEUED_JOBS)
+    calls = [_call(lambda: provider._submit(lambda: "queued")) for _ in range(40)]
+    _queued(provider, 40)
     try:
-        rejected, result, _ = _call(lambda: provider._submit(lambda: "must not run", wait=4,
-                                                            may_commit=True))
-        assert rejected.wait(0.5), "full admission must not occupy another caller until timeout"
-        assert isinstance(result.get("error"), UpstreamBusy)
-        assert not hasattr(result["error"], "pending_operation")
-        assert provider._jobs.qsize() == provider.MAX_QUEUED_JOBS
+        done, result, _ = _call(lambda: provider._submit(lambda: "saved", PRIO_WRITE,
+                                                       may_commit=True))
+        _queued(provider, 41)
+        assert not done.wait(.1)
+        assert active_sso_executions() == 1
         assert not provider.broken
     finally:
         release.set()
     assert owner_done.wait(1)
+    assert done.wait(1) and result == {"value": "saved"}
     for done, result, _ in calls:
         assert done.wait(1)
         assert result == {"value": "queued"}
@@ -189,8 +193,7 @@ def test_execution_gets_its_own_budget_after_queue_wait(provider):
     assert result == {"value": "finished"}
 
 
-@pytest.mark.parametrize("wait", [None, 930], ids=["normal", "maximum-upload"])
-def test_default_queue_budget_does_not_grow_with_running_or_upload_budget(provider, monkeypatch, wait):
+def test_normal_job_waits_past_queue_budget_and_then_executes(provider, monkeypatch):
     started, release = threading.Event(), threading.Event()
     monkeypatch.setattr(provider, "JOB_TIMEOUT", 2)
     dispatched = []
@@ -202,15 +205,130 @@ def test_default_queue_budget_does_not_grow_with_running_or_upload_budget(provid
         assert started.wait(1)
         monkeypatch.setattr(provider, "QUEUE_TIMEOUT", .03)
         queued_done, queued_result, _ = _call(lambda: provider._submit(
-            lambda: dispatched.append("late write"), wait=wait, may_commit=True))
-        assert queued_done.wait(.5), "the queue budget must expire before the much longer running budget"
-        assert isinstance(queued_result.get("error"), UpstreamBusy)
-        assert not hasattr(queued_result["error"], "pending_operation")
+            lambda: dispatched.append("write"), may_commit=True))
+        _queued(provider, 1)
+        assert not queued_done.wait(.1)
         assert not provider.broken and not owner_done.is_set()
     finally:
         release.set()
     assert owner_done.wait(1) and owner_result == {"value": None}
-    assert dispatched == []
+    assert queued_done.wait(1) and queued_result == {"value": None}
+    assert dispatched == ["write"]
+
+
+def test_upload_waits_without_borrowing_its_execution_budget_for_queueing(provider, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    sent = []
+    def hold():
+        started.set()
+        assert release.wait(3)
+    monkeypatch.setattr(provider, "QUEUE_TIMEOUT", .02)
+    monkeypatch.setattr(provider, "_write_multipart", lambda *args: sent.append(args[2]) or {"id": "file"})
+    owner_done, _, _ = _call(lambda: provider._submit(hold))
+    assert started.wait(1)
+    done, result, _ = _call(lambda: provider.post_multipart("/attachments", "draft.txt", b"draft"))
+    try:
+        _queued(provider, 1)
+        assert not done.wait(.1) and sent == []
+    finally:
+        release.set()
+    assert owner_done.wait(1) and done.wait(1)
+    assert result == {"value": {"id": "file"}} and sent == ["draft.txt"]
+
+
+def _submit_with_cancellation(provider, event, fn, **kwargs):
+    token = request_cancelled.set(event)
+    try:
+        return provider._submit(fn, **kwargs)
+    finally:
+        request_cancelled.reset(token)
+
+
+def test_disconnected_queued_write_releases_closure_without_dispatching(provider):
+    entered, release, disconnected = threading.Event(), threading.Event(), threading.Event()
+    posts = []
+    def hold():
+        entered.set()
+        assert release.wait(3)
+    owner_done, _, _ = _call(lambda: provider._submit(hold))
+    assert entered.wait(1)
+    done, result, _ = _call(lambda: _submit_with_cancellation(
+        provider, disconnected, lambda: posts.append("POST"), lane="write", may_commit=True))
+    try:
+        _queued(provider, 1)
+        disconnected.set()
+        assert done.wait(1)
+        error = result["error"]
+        assert isinstance(error, RequestCancelled) and error.executed is False
+        assert not isinstance(error, UpstreamUnavailable)
+        assert not hasattr(error, "pending_operation")
+        assert provider._jobs.empty() and posts == [] and not provider.broken
+    finally:
+        release.set()
+    assert owner_done.wait(1)
+    assert provider._submit(lambda: "still connected") == "still connected"
+    assert posts == []
+
+
+def test_disconnect_between_worker_start_and_dispatch_never_sends_write(provider):
+    disconnected = threading.Event()
+    posts = []
+    provider._browser.is_connected = lambda: disconnected.set() or True
+    with pytest.raises(RequestCancelled) as caught:
+        _submit_with_cancellation(provider, disconnected, lambda: posts.append("POST"),
+                                  lane="write", may_commit=True)
+    assert caught.value.executed is False
+    assert not hasattr(caught.value, "pending_operation")
+    assert posts == [] and not provider.broken and not provider.settling
+
+
+def test_disconnect_after_dispatch_keeps_running_write_and_pending_receipt(provider):
+    entered, release, disconnected = threading.Event(), threading.Event(), threading.Event()
+    posts = []
+    def write():
+        posts.append("POST")
+        entered.set()
+        assert release.wait(3)
+        return {"id": "committed-once"}
+    done, result, _ = _call(lambda: _submit_with_cancellation(
+        provider, disconnected, write, wait=.04, lane="write", may_commit=True))
+    try:
+        assert entered.wait(1)
+        disconnected.set()
+        assert done.wait(1)
+        error = result["error"]
+        assert isinstance(error, UpstreamUnavailable) and not isinstance(error, RequestCancelled)
+        operation = error.pending_operation
+        assert not operation.done and posts == ["POST"] and not provider.broken
+    finally:
+        release.set()
+    _until(lambda: operation.done)
+    assert operation.result_now() == {"id": "committed-once"}
+    assert posts == ["POST"] and not provider.broken
+
+
+def test_priority_burst_still_gives_older_background_work_a_turn(provider):
+    started, release = threading.Event(), threading.Event()
+    order = []
+    def hold():
+        started.set()
+        assert release.wait(3)
+    owner_done, _, _ = _call(lambda: provider._submit(hold))
+    assert started.wait(1)
+    calls = [_call(lambda: provider._submit(lambda: order.append("background"), PRIO_BACKGROUND))]
+    _queued(provider, 1)
+    calls.extend(_call(lambda: provider._submit(lambda: order.append("write"), PRIO_WRITE))
+                 for _ in range(18))
+    _queued(provider, 19)
+    try:
+        assert order == []
+    finally:
+        release.set()
+    assert owner_done.wait(1)
+    assert all(done.wait(1) for done, _, _ in calls)
+    assert order[0] == "write"
+    assert order.index("background") < 10
+    assert order.count("write") == 18
 
 
 def test_default_running_job_can_outlive_its_short_queue_budget(provider, monkeypatch):
@@ -271,9 +389,9 @@ def test_late_startup_after_constructor_timeout_releases_browser_and_owner(monke
     launching, release, closed, stopped = (threading.Event() for _ in range(4))
     browser = SimpleNamespace(new_context=lambda **_: object(), close=closed.set)
     driver = SimpleNamespace(stop=stopped.set)
-    sync_api = ModuleType("playwright.sync_api")
-    sync_api.sync_playwright = lambda: SimpleNamespace(start=lambda: driver)
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    sync_api = ModuleType("playwright.async_api")
+    sync_api.async_playwright = lambda: SimpleNamespace(start=lambda: driver)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", sync_api)
     monkeypatch.setattr(SsoSessionProvider, "START_TIMEOUT", 0.04)
 
     def launch(*_args, **_kwargs):
@@ -306,10 +424,10 @@ def test_partial_startup_failure_stops_driver_even_when_browser_close_fails(monk
         raise RuntimeError("browser already disconnected")
 
     browser = SimpleNamespace(new_context=fail_context, close=fail_close)
-    sync_api = ModuleType("playwright.sync_api")
-    sync_api.sync_playwright = lambda: SimpleNamespace(
+    sync_api = ModuleType("playwright.async_api")
+    sync_api.async_playwright = lambda: SimpleNamespace(
         start=lambda: SimpleNamespace(stop=stopped.set))
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", sync_api)
     monkeypatch.setattr("app.auth.sso_session._launch", lambda *_args, **_kwargs: browser)
     store = SimpleNamespace(any_exists=lambda: True, merged=lambda: {"cookies": []})
     with pytest.raises(RuntimeError, match="context creation failed"):
@@ -317,30 +435,16 @@ def test_partial_startup_failure_stops_driver_even_when_browser_close_fails(monk
     assert stopped.wait(1)
 
 
-def test_stalled_browser_relaunch_settles_without_late_write(provider, monkeypatch):
-    relaunching, release = threading.Event(), threading.Event()
+def test_disconnected_browser_never_dispatches_late_write(provider):
     writes = []
     provider._browser.is_connected = lambda: False
-
-    def relaunch():
-        relaunching.set()
-        assert release.wait(4)
-
-    monkeypatch.setattr(provider, "_relaunch", relaunch)
-    done, result, _ = _call(
-        lambda: provider._submit(lambda: writes.append("sent"), wait=1, may_commit=True))
-    assert relaunching.wait(1)
-    try:
-        assert done.wait(2)
-        assert isinstance(result["error"], UpstreamUnavailable)
-        assert not isinstance(result["error"], UpstreamBusy)
-        assert not hasattr(result["error"], "pending_operation")
-        assert not provider.broken and provider.settling
-    finally:
-        release.set()
+    with pytest.raises(UpstreamUnavailable) as caught:
+        provider._submit(lambda: writes.append("sent"), wait=1, may_commit=True)
+    assert not hasattr(caught.value, "pending_operation")
+    assert provider.broken
     provider.close()
-    assert not provider._thread.is_alive()
-    assert writes == []
+    provider._thread.join(timeout=1)
+    assert not provider._thread.is_alive() and writes == []
 
 
 @pytest.mark.parametrize("native", [False, True], ids=["python-timeout", "playwright-timeout"])
@@ -481,7 +585,7 @@ def test_settling_observer_failure_does_not_drop_pending_write_ownership(provide
         operation = result["error"].pending_operation
         assert not operation.done and provider.settling and not provider.broken
         with pytest.raises(UpstreamBusy):
-            provider._submit(lambda: pytest.fail("pending write was dispatched twice"))
+            provider._submit(lambda: pytest.fail("pending write was dispatched twice"), wait=.03)
     finally:
         release.set()
     _until(lambda: operation.done)
@@ -552,9 +656,9 @@ def test_startup_budget_covers_native_launch_without_abandoning_usable_owner(mon
     assert launch_options == [{"headless": True, "timeout": 30000}]
     assert launch_options[0]["timeout"] < SsoSessionProvider.START_TIMEOUT * 1000
     driver = SimpleNamespace(stop=lambda: None)
-    sync_api = ModuleType("playwright.sync_api")
-    sync_api.sync_playwright = lambda: SimpleNamespace(start=lambda: driver)
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    sync_api = ModuleType("playwright.async_api")
+    sync_api.async_playwright = lambda: SimpleNamespace(start=lambda: driver)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", sync_api)
     monkeypatch.setattr(SsoSessionProvider, "START_TIMEOUT", 2)
     def launch(*_args, **_kwargs):
         launching.set()

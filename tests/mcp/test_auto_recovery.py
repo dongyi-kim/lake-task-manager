@@ -116,12 +116,9 @@ def test_health_and_restart_ack_use_no_jira_and_deduplicate_generation(build_env
                 second = await asyncio.wait_for(http.post("/mcp", json={"jsonrpc": "2.0", "id": 2,
                     "method": "tools/call", "params": {"name": "request_mcp_restart",
                         "arguments": {"expected_generation": generation}}}), 5)
-                if second.status_code == 503:
-                    assert second.json()["executed"] is False
-                else:
-                    assert second.status_code == 200
-                    assert second.json()["result"]["structuredContent"]["data"]["status"] in {
-                        "already_queued", "generation_changed"}
+                assert second.status_code == 200
+                assert second.json()["result"]["structuredContent"]["data"]["status"] in {
+                    "already_queued", "generation_changed"}
                 await wait_for_replacement(host, old_loop)
                 health = await call("get_mcp_health")
                 assert health["state"] == "healthy" and health["generation"] == generation + 1
@@ -190,9 +187,13 @@ def test_blocked_mcp_loop_keeps_app_responsive_and_never_starts_over_old_worker(
                 assert host.health_snapshot()["lastRecoveryReason"] == "shutdown_timeout"
                 async with http_client(env) as http:
                     assert (await http.get("/test-live")).json() == {"status": "ok"}
-                    refused = await http.post("/mcp", json={"jsonrpc": "2.0", "id": 1,
-                        "method": "tools/list"})
-                    assert refused.status_code == 503 and refused.json()["executed"] is False
+                    queued = asyncio.create_task(http.post("/mcp", json={"jsonrpc": "2.0", "id": 1,
+                        "method": "tools/list"}))
+                    await asyncio.sleep(.05)
+                    assert not queued.done() and host._queue.active == 0 and host._queue.waiting == 1
+                    release.set()
+                    response = await asyncio.wait_for(queued, 5)
+                    assert response.status_code == 200 and response.json()["result"]["tools"]
                 assert not env.calls
             finally:
                 release.set()

@@ -133,15 +133,14 @@ def test_queued_background_timeout_does_not_retire_busy_provider():
     with pytest.raises(UpstreamUnavailable):
         p._submit(lambda: ran.append(1), PRIO_BACKGROUND, wait=0.001)
     assert not p.broken
-    _priority, _seq, (job, _done, _box) = p._jobs.get_nowait()
-    job()  # Eventually dequeued work must be cancelled, not re-run after the next timer.
+    assert p._jobs.empty()  # Cancelled closures release payloads before the owner resumes.
     assert ran == []
 
 
 def test_silent_renewal_respects_background_priority():
     p = object.__new__(SsoSessionProvider)
     captured = []
-    p._submit = lambda fn, priority, *, wait: captured.append((priority, wait))
+    p._submit = lambda fn, priority, *, execution_timeout: captured.append((priority, execution_timeout))
     with background_upstream():
         p.renew_silent([])
     assert captured == [(PRIO_BACKGROUND, p.RENEW_TIMEOUT)]

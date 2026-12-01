@@ -7,22 +7,26 @@ import { createAuthRecovery } from "./apiAuth.js";
 // updated: 2026-07-09
 import { clearPendingMutation, loadPendingMutation, newMutationId,
          savePendingMutation } from "./mutationId.js";
-// One total deadline covers browser admission, network/auth/retries and body parsing.
+// A dispatch deadline covers network/auth/retries and body parsing after queue admission.
 // Slow Jira waits asynchronously; the request pools keep admitted work bounded.
 const REQUEST_TIMEOUT_MS = 240 * 1000;
 const TIMELINE_TIMEOUT_MS = 240 * 1000;
-const readPool = new RequestPool(6, 32);
-const writePool = new RequestPool(2, 0);
-const controlPool = new RequestPool(2, 8);
+const readPool = new RequestPool(6);
+const writePool = new RequestPool(2);
+const controlPool = new RequestPool(2);
 // A 401 owner keeps its lane permit while awaiting recovery. The probe must
 // therefore have its own bounded lane, independent of those waiting owners.
-const authProbePool = new RequestPool(1, 8);
+const authProbePool = new RequestPool(1);
 // HTTP/1 browsers have six connections per origin. Reserve two for controls,
 // across both ordinary reads/writes and NDJSON response bodies.
-const businessNetworkPool = new RequestPool(4, 32);
+const businessNetworkPool = new RequestPool(3);
+const writeNetworkPool = new RequestPool(1);
+const editReadPool = new RequestPool(1);
+const editReadPath = path => /^\/api\/ticket\/[^/?]+\/(?:editmeta|menu)(?:\?|$)/.test(path)
+  || /^\/api\/ticket\/[^/?]+\?fresh=1(?:&|$)/.test(path);
 
 const authRecovery = createAuthRecovery({
-  probe: () => req("/api/auth/probe?recover=1", { method: "POST", timeoutMs: 45 * 1000 }),
+  probe: () => req("/api/auth/probe?recover=1", { method: "POST", timeoutMs: REQUEST_TIMEOUT_MS }),
   loginRequired: () => { watchAuth(); window.dispatchEvent(new CustomEvent("need-login", { detail: { silentFailed: true } })); },
   recovered: () => window.dispatchEvent(new CustomEvent("auth-ok")),
 });
@@ -111,14 +115,17 @@ async function req(path, opts) {
   }
   o.signal = ctl.signal;
   const read = !mutation && /^(GET|HEAD)$/.test(String(o.method || 'GET').toUpperCase());
-  const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
-  let r, release, releaseNetwork, started = false;
+  let timer, r, release, releaseNetwork, started = false;
   try {
     const probe = /^\/api\/auth\/probe\/?(?:\?|$)/.test(path);
     const control = authControlPath(path) || /^\/api\/(?:health|app\/diagnostics|app\/quit)(?:[/?]|$)/.test(path)
       || trackingControlPath(path, String(o.method || 'GET').toUpperCase());
-    release = await (probe ? authProbePool : control ? controlPool : read ? readPool : writePool).acquire(ctl.signal);
-    if (!control) releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
+    const editRead = read && editReadPath(path);
+    release = await (probe ? authProbePool : control ? controlPool : editRead ? editReadPool : read ? readPool : writePool).acquire(ctl.signal);
+    if (!control && !editRead) releaseNetwork = await (read ? businessNetworkPool : writeNetworkPool).acquire(ctl.signal);
+    // Waiting for our own queue is not a Jira timeout. Caller cancellation still
+    // removes an unstarted request; the network budget begins only at dispatch.
+    timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
     for (let attempt = 0; ; attempt++) {
       ctl.signal.throwIfAborted();
       // Auth recovery owns its abort classification (in particular a rejected write).
@@ -205,10 +212,10 @@ async function streamNdjson(path, onEvent, signal) {
     clearTimeout(timer);
     timer = setTimeout(() => { timedOut = true; ctl.abort(); }, REQUEST_TIMEOUT_MS);
   };
-  arm();
   try {
     releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
     ctl.signal.throwIfAborted();
+    arm();
     const generation = authRecovery.generation;
     const response = await fetchWithAuth(path, {
       signal: ctl.signal, headers: { Accept: "application/x-ndjson" }, cache: "no-store",

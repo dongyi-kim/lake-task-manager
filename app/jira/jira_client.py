@@ -12,7 +12,7 @@ import re
 import sys
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import date, timedelta
 from html import escape, unescape
@@ -721,10 +721,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
                     candidate.close()
                 except Exception:
                     pass
-        try:
-            result = future.result(timeout=self.PROVIDER_WAIT_SECONDS)
-        except FutureTimeoutError:
-            raise UpstreamBusy("Jira 연결을 준비 중입니다. 잠시 후 다시 시도해 주세요.") from None
+        result = future.result()
         if isinstance(result, _ProviderStartupFailure):
             raise result.new_exception() from None
         return result

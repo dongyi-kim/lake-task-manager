@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 
 import anyio
 import httpx2
@@ -10,83 +11,69 @@ from mcp.client.streamable_http import streamable_http_client
 import pytest
 
 
-def test_sdk_overload_keeps_ui_and_auth_available_and_recovers(build_env):
+def test_sdk_burst_queues_beyond_transport_capacity_and_keeps_ui_auth_writes_available(build_env):
     env = build_env()
     release = threading.Event()
-    entered = []
-    results = []
+    entered, results = [], []
+    lock = threading.Lock()
+    active = maximum = 0
 
     @env.app.get("/capacity-health")
     def health():
-        # Like ordinary UI routes, this intentionally needs the default AnyIO pool.
         return {"status": "ok"}
 
-    async def scenario():
-        saturated = anyio.Event()
-        caller_loop = asyncio.get_running_loop()
-
-        def record_start(index):
+    def held_read(index: int) -> dict:
+        nonlocal active, maximum
+        with lock:
             entered.append(index)
-            if len(entered) == 8:
-                caller_loop.call_soon_threadsafe(saturated.set)
-
-        def held_read(index: int) -> dict:
-            anyio.from_thread.run_sync(record_start, index)
+            active += 1
+            maximum = max(maximum, active)
+        try:
             assert release.wait(15), "test did not release its held workers"
+            # Completion order intentionally differs from submission order.
+            time.sleep((index * 7 % 5) * .003)
             return {"index": index}
+        finally:
+            with lock:
+                active -= 1
 
-        env.runtime.register(held_read, read_only=True, output_type=dict)
+    env.runtime.register(held_read, read_only=True, output_type=dict)
+
+    async def scenario():
         async with env.app.router.lifespan_context(env.app):
             async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=env.app),
                     base_url=env.runtime.url.removesuffix("/mcp"),
                     headers={"Authorization": "Bearer " + env.runtime.credentials.token()}) as http:
                 async with Client(streamable_http_client(env.runtime.url, http_client=http)) as mcp:
-                    # Discover the catalog before measuring admission/control-lane latency.
-                    # Otherwise the SDK's first successful call fetches every output schema
-                    # inside the one-second overload assertion (failed calls skip that fetch).
                     await mcp.list_tools()
                     async def call(index):
                         results.append(await mcp.call_tool("held_read", {"index": index}))
 
                     async with anyio.create_task_group() as group:
                         try:
-                            for index in range(8):
+                            for index in range(40):
                                 group.start_soon(call, index)
-                            # Establish saturation before probing overload. This deadline only
-                            # catches deadlocks; the UI/control-lane latency assertion stays below.
                             with anyio.fail_after(10):
-                                await saturated.wait()
-                                # Exercise the tool-lane error envelope below the
-                                # separate transport parser cap. Concurrent HTTP
-                                # overflow is covered by transport_responsiveness.
-                                for index in range(8, 24):
-                                    await call(index)
-                            assert len(entered) == 8
-                            assert len(results) == 16
-                            for result in results:
-                                error = result.structured_content["error"]
-                                assert result.is_error and error["code"] == "rate_limited"
-                                assert error["executed"] is False and error["retryable"] is True
-                            with anyio.fail_after(1):
+                                while env.runtime._work_lane._queue.waiting != 32:
+                                    await anyio.sleep(.005)
+                            assert len(entered) == 8 and results == []
+                            assert env.runtime.transport_host._queue.active == 0
+                            with anyio.fail_after(2):
                                 assert (await http.get("/capacity-health")).json() == {"status": "ok"}
                                 auth = await mcp.call_tool("get_auth_status", {})
                                 guide = await mcp.call_tool("get_content_guide", {})
-                            assert not auth.is_error and not guide.is_error
-                            arguments = {"body": {"type": "Task", "summary": "Capacity receipt",
-                                                  "clientMutationId": "capacity:create:0001"}}
-                            rejected = await mcp.call_tool("create_task", arguments)
-                            assert rejected.is_error
-                            assert rejected.structured_content["error"]["executed"] is False
-                            assert rejected.structured_content["error"]["retryWithSameMutationId"] is True
-                            assert not any(method == "post" for method, _, _ in env.calls)
+                                arguments = {"body": {"type": "Task", "summary": "Capacity receipt",
+                                                      "clientMutationId": "capacity:create:0001"}}
+                                created = await mcp.call_tool("create_task", arguments)
+                            assert not auth.is_error and not guide.is_error and not created.is_error
+                            assert len(entered) == 8
                         finally:
                             release.set()
-                    assert sum(not result.is_error for result in results) == 8
-                    recovered = await mcp.call_tool("held_read", {"index": 40})
-                    assert not recovered.is_error
-                    created = await mcp.call_tool("create_task", arguments)
+                    assert len(results) == 40 and all(not result.is_error for result in results)
+                    assert sorted(result.structured_content["data"]["index"] for result in results) == list(range(40))
+                    assert maximum == 8 and env.runtime._work_lane.quiescent
                     repeated = await mcp.call_tool("create_task", arguments)
-                    assert not created.is_error and repeated.structured_content == created.structured_content
+                    assert repeated.structured_content == created.structured_content
                     assert sum(method == "post" and path == "/rest/api/2/issue"
                                for method, path, _ in env.calls) == 1
 
@@ -109,6 +96,36 @@ def test_cancelled_admitted_write_never_starts_after_worker_queue_releases():
         await anyio.sleep(0)
         assert calls == []
         assert await lane.run(lambda: "recovered") == "recovered"
+
+    anyio.run(scenario)
+
+
+def test_tool_queue_is_fifo_and_disconnected_waiter_never_runs():
+    from app.local_mcp.capacity import ToolLane, ToolRequestCancelled, request_disconnected
+
+    async def scenario():
+        lane, calls = ToolLane(1), []
+        # Own capacity without allocating a worker; enqueue in a known order.
+        await lane._queue.acquire()
+        tasks = []
+        abandoned = threading.Event()
+        for index in range(4):
+            token = request_disconnected.set(abandoned if index == 1 else None)
+            try:
+                tasks.append(asyncio.create_task(lane.run(lambda index=index: calls.append(index))))
+            finally:
+                request_disconnected.reset(token)
+            with anyio.fail_after(2):
+                while lane._queue.waiting != index + 1:
+                    await anyio.sleep(.001)
+        abandoned.set()
+        with pytest.raises(ToolRequestCancelled):
+            await tasks[1]
+        assert lane._queue.waiting == 3 and calls == []
+        lane._queue.release()
+        await asyncio.wait_for(asyncio.gather(tasks[0], tasks[2], tasks[3]), 3)
+        assert calls == [0, 2, 3]
+        assert lane.quiescent and lane._queue.active == lane._queue.waiting == 0
 
     anyio.run(scenario)
 
@@ -138,7 +155,7 @@ def test_provider_busy_is_not_classified_as_transport_or_login_failure(build_env
 
 
 def test_cancelled_running_write_keeps_capacity_until_real_completion():
-    from app.local_mcp.capacity import ToolCapacityExceeded, ToolLane
+    from app.local_mcp.capacity import ToolLane
 
     release, entered, finished = threading.Event(), threading.Event(), threading.Event()
     writes = []
@@ -154,31 +171,24 @@ def test_cancelled_running_write_keeps_capacity_until_real_completion():
     async def scenario():
         lane = ToolLane(1)
         task = asyncio.create_task(lane.run(write))
+        following = None
         try:
             with anyio.fail_after(2):
                 while not entered.is_set():
-                    await anyio.sleep(0.001)
-            # Raw asyncio cancellation bypasses AnyIO's cancellation shield, as can
-            # transport teardown. The worker must still own its admission permit.
+                    await anyio.sleep(.001)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            with pytest.raises(ToolCapacityExceeded):
-                await lane.run(lambda: writes.append("duplicate"))
+            following = asyncio.create_task(lane.run(lambda: writes.append("following")))
+            with anyio.fail_after(2):
+                while lane._queue.waiting != 1:
+                    await anyio.sleep(.001)
+            assert lane.active_count == 1 and writes == [] and not following.done()
         finally:
             release.set()
-        with anyio.fail_after(2):
-            while not finished.is_set():
-                await anyio.sleep(0.001)
-            # finished is set inside the callable, just before the worker releases
-            # admission. Observe that release rather than assuming thread timing.
-            while True:
-                try:
-                    assert await lane.run(lambda: "recovered") == "recovered"
-                    break
-                except ToolCapacityExceeded:
-                    await anyio.sleep(0.001)
-        assert writes == ["written"]
+        await asyncio.wait_for(following, 2)
+        assert finished.is_set() and lane.quiescent
+        assert writes == ["written", "following"]
 
     anyio.run(scenario)
 
@@ -249,13 +259,15 @@ def test_large_output_preparation_keeps_worker_admission_and_transport_responsiv
                             assert not env.runtime._work_lane.quiescent
                             with anyio.fail_after(2):
                                 health = await mcp.call_tool("get_mcp_health", {})
-                                refused = await mcp.call_tool("large_read", {})
+                            group.start_soon(call)
+                            with anyio.fail_after(2):
+                                while env.runtime._work_lane._queue.waiting != 1:
+                                    await anyio.sleep(.005)
                             assert not health.is_error
-                            assert refused.structured_content["error"]["code"] == "rate_limited"
-                            assert len(prepared) == 8
+                            assert len(prepared) == 8 and results == []
                         finally:
                             release.set()
-                    assert len(results) == 8 and all(not result.is_error for result in results)
+                    assert len(results) == 9 and all(not result.is_error for result in results)
                     assert env.runtime._work_lane.quiescent
     anyio.run(scenario)
 

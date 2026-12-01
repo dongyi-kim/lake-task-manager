@@ -1,5 +1,6 @@
 """Real Chromium round trip against two local fake SSO domains; never corporate Jira."""
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -12,10 +13,12 @@ from app.auth.sso_session import SsoSessionProvider
 from app.auth.sso_store import SsoStore
 
 
-def test_idp_redirect_cookie_survives_restart_and_renews_without_login_ui(tmp_path):
+def test_idp_redirect_cookie_survives_restart_and_renews_without_login_ui(tmp_path, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
     forms = []
     navigations = []
+    requests = []
+    phase = {"name": "manual-login"}
 
     class FakeSSO(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -30,9 +33,20 @@ def test_idp_redirect_cookie_survives_restart_and_renews_without_login_ui(tmp_pa
 
         def do_GET(self):
             path = urlsplit(self.path).path
+            cookies = self.headers.get("Cookie", "")
+            evidence = {"phase": phase["name"], "path": path,
+                        "destination": self.headers.get("Sec-Fetch-Dest", ""),
+                        "mode": self.headers.get("Sec-Fetch-Mode", ""),
+                        "hasSso": "SSO=valid" in cookies,
+                        "hasJira": "JIRA=valid" in cookies}
+            requests.append(evidence)
+            if path == "/favicon.ico":
+                # Browser resource discovery must not enter the synthetic SSO
+                # redirect flow or be mistaken for a displayed login document.
+                self.reply(204)
+                return
             if path == "/":
                 navigations.append(1)
-            cookies = self.headers.get("Cookie", "")
             if path == "/rest/api/2/myself":
                 if "JIRA=valid" in cookies:
                     self.reply(200, json.dumps({"name": "fixture-user"}).encode(),
@@ -47,7 +61,8 @@ def test_idp_redirect_cookie_survives_restart_and_renews_without_login_ui(tmp_pa
                 if "SSO=valid" in cookies:
                     self.reply(302, Location=base + "/callback")
                 else:
-                    forms.append(1)
+                    if evidence["destination"] == "document" and evidence["mode"] == "navigate":
+                        forms.append(evidence)
                     self.reply(200, b'<a href="/sign-in">Sign in</a>', Content_Type="text/html")
             elif "JIRA=valid" in cookies:
                 self.reply(200, b"<title>Jira fixture</title>", Content_Type="text/html")
@@ -62,9 +77,14 @@ def test_idp_redirect_cookie_survives_restart_and_renews_without_login_ui(tmp_pa
     store = SsoStore(str(tmp_path / "session.json"), {"jira": base})
     provider = None
     try:
+        executable = os.environ.get('LTM_BROWSER_EXECUTABLE')
+        launch_options = {'executable_path': executable} if executable else {}
+        if executable:
+            monkeypatch.setattr('app.auth.sso_session._launch',
+                lambda driver, headless: driver.chromium.launch(headless=headless, **launch_options))
         with playwright.sync_playwright() as p:
             try:
-                browser = p.chromium.launch(headless=True)
+                browser = p.chromium.launch(headless=True, **launch_options)
             except playwright.Error as exc:
                 if "Executable doesn't exist" in str(exc):
                     pytest.skip("Optional Chromium binary is not installed in this environment")
@@ -84,19 +104,24 @@ def test_idp_redirect_cookie_survives_restart_and_renews_without_login_ui(tmp_pa
         assert idp in json.loads(store.path("identity").read_text())["authOrigins"]
         # Expire only Jira, retaining the separate IdP session across a provider/browser restart.
         saved = json.loads(store.path("jira").read_text())
-        saved["cookies"][0]["value"] = "expired"
+        next(cookie for cookie in saved['cookies'] if cookie['name'] == 'JIRA')['value'] = 'expired'
         store.save("jira", saved)
+        phase["name"] = "restart-renewal"
         provider = SsoSessionProvider(base, store)
         with background_upstream():
             assert provider.renew_silent([(base, ["/rest/api/2/myself"])],
                                          save_cb=lambda state: store.save("jira", state))
         assert provider.get_json("/rest/api/2/myself")["name"] == "fixture-user"
         navigation_count = len(navigations)
+        phase["name"] = "already-authenticated"
         with background_upstream():
             assert provider.renew_silent([(base, ["/rest/api/2/myself"])])
         assert len(navigations) == navigation_count  # A live provider needs no new login navigation.
-        assert forms == [1]  # Only the first manual login; restart recovery never displayed a form.
-        assert json.loads(store.path("jira").read_text())["cookies"][0]["value"] == "valid"
+        # Renewal success plus /myself proves the IdP cookie survived. Count
+        # document navigations by phase, rather than every request to /login.
+        assert [form["phase"] for form in forms] == ["manual-login"], requests
+        assert next(cookie for cookie in json.loads(store.path('jira').read_text())['cookies']
+                    if cookie['name'] == 'JIRA')['value'] == 'valid'
     finally:
         if provider is not None:
             provider.close()

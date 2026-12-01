@@ -123,7 +123,7 @@ def test_failed_launch_is_shared_with_forty_callers_and_cools_down(client, failu
     assert launches == [1, 1]
 
 
-def test_followers_have_bounded_wait_without_holding_state_lock_or_restarting(client):
+def test_followers_wait_for_shared_startup_without_holding_state_lock_or_restarting(client):
     started, release = threading.Event(), threading.Event()
     launches, healthy = [], SimpleNamespace(close=lambda: None)
     client.PROVIDER_WAIT_SECONDS = 0.04
@@ -139,9 +139,8 @@ def test_followers_have_bounded_wait_without_holding_state_lock_or_restarting(cl
     assert started.wait(1)
     calls = [_call(lambda: client.provider) for _ in range(40)]
     try:
-        for done, result in calls:
-            assert done.wait(0.5)
-            assert type(result["error"]) is UpstreamBusy
+        time.sleep(.1)
+        assert all(not done.is_set() for done, _ in calls)
         assert not owner_done.is_set()
         assert launches == [1]
         assert client._provider_lock.acquire(blocking=False)
@@ -152,6 +151,8 @@ def test_followers_have_bounded_wait_without_holding_state_lock_or_restarting(cl
         release.set()
     assert owner_done.wait(1)
     assert owner_result == {"value": healthy}
+    for done, result in calls:
+        assert done.wait(2) and result == {"value": healthy}
     assert client.provider is healthy
     assert launches == [1]
 

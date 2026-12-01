@@ -1,25 +1,22 @@
 """Bound MCP workers without borrowing the UI's default AnyIO worker capacity."""
 
+import asyncio
 import threading
-from contextvars import ContextVar
 
 import anyio
-
-
-class ToolCapacityExceeded(Exception):
-    """The operation was rejected before its callable could execute."""
+from app.infra.work_queue import WorkQueue, request_cancelled
 
 
 class ToolRequestCancelled(Exception):
     """The HTTP caller disconnected before this callable started."""
 
 
-request_disconnected = ContextVar("ltm_mcp_disconnected", default=None)
+request_disconnected = request_cancelled
 
 
 class ToolLane:
     def __init__(self, capacity):
-        self._permits = threading.BoundedSemaphore(capacity)
+        self._queue = WorkQueue(capacity)
         self.limiter = anyio.CapacityLimiter(capacity)
         self._ownership_lock = threading.Lock()
         self._owned = 0
@@ -37,14 +34,18 @@ class ToolLane:
     def _release(self):
         with self._ownership_lock:
             self._owned -= 1
-        self._permits.release()
+        self._queue.release()
 
-    async def run(self, fn):
+    async def run(self, fn, *, ready=None):
         disconnected = request_disconnected.get()
-        # No waiting backlog: especially writes must not start much later after
-        # their caller has already given up. Other lanes and the UI stay usable.
-        if not self._permits.acquire(blocking=False):
-            raise ToolCapacityExceeded
+        # Waiting owns no thread. A disconnected queued mutation never starts;
+        # an already running mutation keeps its lease through real completion.
+        try:
+            await self._queue.acquire(cancelled=disconnected, ready=ready)
+        except asyncio.CancelledError:
+            if disconnected is not None and disconnected.is_set():
+                raise ToolRequestCancelled from None
+            raise
         with self._ownership_lock:
             self._owned += 1
         lock = threading.Lock()

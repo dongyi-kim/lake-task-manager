@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app.auth.base import (MutationOutcomeUnknown, PermissionDenied, QueryStateChanged, SessionExpired, UpstreamBusy,
+from app.auth.base import (MutationOutcomeUnknown, PermissionDenied, QueryStateChanged, RequestCancelled, SessionExpired, UpstreamBusy,
                            UpstreamUnavailable)
 from app.auth.sso_session import active_sso_executions
 from app.infra.cache import Cache, CacheReadPolicyError
@@ -397,6 +397,12 @@ def _on_query_state_changed(request: Request, exc: QueryStateChanged):
         status_code=503, headers={"Retry-After": "1"},
         content={"error": str(exc), "code": "query_state_changed",
                  "retryable": True, "needLogin": False})
+
+
+@app.exception_handler(RequestCancelled)
+def _on_request_cancelled(request: Request, exc: RequestCancelled):
+    return JSONResponse(status_code=499, content={"error": "요청이 취소되었습니다.",
+        "code": "request_cancelled", "retryable": False, "needLogin": False})
 
 
 @app.exception_handler(CacheReadPolicyError)

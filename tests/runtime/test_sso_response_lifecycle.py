@@ -60,10 +60,10 @@ def provider(monkeypatch):
     context = SimpleNamespace(request=request, cookies=lambda *_: [])
     browser = SimpleNamespace(new_context=lambda **_: context, is_connected=lambda: True,
                               close=lambda: None)
-    sync_api = ModuleType("playwright.sync_api")
-    sync_api.sync_playwright = lambda: SimpleNamespace(
+    sync_api = ModuleType("playwright.async_api")
+    sync_api.async_playwright = lambda: SimpleNamespace(
         start=lambda: SimpleNamespace(stop=lambda: None))
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", sync_api)
     monkeypatch.setattr("app.auth.sso_session._launch", lambda *_a, **_kw: browser)
     store = SimpleNamespace(any_exists=lambda: True, merged=lambda: {"cookies": []})
     result = SsoSessionProvider("https://jira.example", store)

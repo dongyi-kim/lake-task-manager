@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from app.auth.base import (MutationOutcomeUnknown, MutationPreflightUnavailable, SessionExpired, UpstreamBusy,
+from app.auth.base import (MutationOutcomeUnknown, MutationPreflightUnavailable, RequestCancelled, SessionExpired, UpstreamBusy,
                            UpstreamUnavailable, write_upstream)
 
 
@@ -328,6 +328,11 @@ class MutationReceiptStore:
                     "Jira 응답 연결이 끊겼습니다. 재시도 시 중복 여부를 먼저 확인합니다.",
                     upstream_failed=True,
                 ) from exc
+            except RequestCancelled as exc:
+                # Cancellation proves only that this physical request did not
+                # dispatch. A compound write may have committed an earlier step.
+                raise MutationOutcomeUnknown(mutation_id,
+                    "요청이 취소되어 반영 여부를 보존했습니다. 같은 요청 ID로 결과를 확인해 주세요.") from exc
             except Exception:
                 # validation/known 4xx 등은 확정 실패. 수정 뒤 동일 UI 요청을 다시 제출할 수 있다.
                 self.cache.delete_mutation_receipt(key)

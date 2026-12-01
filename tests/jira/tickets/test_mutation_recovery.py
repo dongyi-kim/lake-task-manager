@@ -5,6 +5,7 @@ transport raises before LTM receives the response.  A retry with the same client
 return that object without a second POST.
 """
 
+import asyncio
 import itertools
 import queue
 import threading
@@ -161,7 +162,7 @@ class _DelayedCommitSsoProvider(SsoSessionProvider):
         _priority, _sequence, job = self._jobs.get(timeout=1)
         fn, done, box = job
         try:
-            box[0] = fn()
+            box[0] = asyncio.run(fn())
         except BaseException as exc:  # noqa: BLE001 - mirrors the production owner loop
             box[1] = exc
         finally:

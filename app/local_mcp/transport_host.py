@@ -2,12 +2,18 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 import threading
 import time
 
 from starlette.responses import JSONResponse
+
 from app.local_mcp.capacity import request_disconnected
 from app.local_mcp.worker_lifecycle import WorkerLifecycle, RequestLease, request_lease
+from app.infra.work_queue import WorkQueue
+
+
+parser_admission = ContextVar("ltm_mcp_parser_admission", default=None)
 
 
 class TransportHost:
@@ -15,7 +21,7 @@ class TransportHost:
         # Eight business workers plus control/SDK headroom. Bound body parsers
         # without letting ordinary work exhaust authentication/health dispatch.
         self.applications = applications
-        self._permits = threading.BoundedSemaphore(capacity)
+        self._queue = WorkQueue(capacity)
         self._worker = WorkerLifecycle(applications, factory=factory, quiescent=quiescent)
         self.monitor_interval, self.probe_timeout = 1.0, .5
 
@@ -44,22 +50,78 @@ class TransportHost:
             yield
 
     def wrap(self, app, *, dynamic=False):
-        async def bridge(scope, receive, send):
+        async def dispatch(scope, receive, send):
+            # Readiness is part of admission: recovery waiters own no slots and
+            # allocate no SDK session or body parser before a live owner exists.
+            await self._queue.acquire(ready=lambda: self._worker._closing or
+                                      self._worker.can_dispatch(self._worker.current))
+            if self._worker._closing:
+                self._queue.release()
+                return await JSONResponse({"error": "MCP is not running", "executed": False},
+                                          status_code=503)(scope, receive, send)
             generation = self._worker.current
-            loop = generation.loop if self._worker.can_dispatch(generation) else None
-            if loop is None:
-                return await JSONResponse({"error": "MCP is not running", "executed": False}, status_code=503)(scope, receive, send)
-            if not self._permits.acquire(blocking=False):
-                return await JSONResponse({"error": "MCP request capacity exceeded", "executed": False},
-                    status_code=429, headers={"Retry-After": "1"})(scope, receive, send)
+            loop = generation.loop
             caller = asyncio.get_running_loop()
             lock = threading.Lock()
             started = cancelled = False
+            parser_owned = True
+
+            def release_parser():
+                nonlocal parser_owned
+                with lock:
+                    if not parser_owned:
+                        return
+                    parser_owned = False
+                self._queue.release()
             lease = RequestLease(generation)
             disconnected = lease.disconnected
             relays = set()
+            disconnect_watch = None
 
-            async def relay(fn, *args, receiving=False, sending=False):
+            def mark_disconnected():
+                with lock:
+                    # ASGI transports can report a normal disconnect as soon as
+                    # the final body is delivered. It must not revoke that ACK.
+                    if not lease.response_complete:
+                        disconnected.set()
+
+            async def outbound(message):
+                if disconnected.is_set():
+                    return
+                await send(message)
+                if message.get("type") == "http.response.body" and not message.get("more_body", False):
+                    # Latch on the socket's loop, before a completion-triggered
+                    # receive() can race the result back to the SDK's loop.
+                    with lock:
+                        if not disconnected.is_set():
+                            lease.response_complete = True
+
+            async def watch_disconnect():
+                # Once the complete body is delivered, this is the sole socket
+                # reader. SDK receive calls share its result instead of racing it.
+                try:
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.disconnect":
+                            mark_disconnected()
+                            return message
+                        await asyncio.sleep(0)
+                except OSError:
+                    mark_disconnected()
+                    return {"type": "http.disconnect"}
+
+            async def inbound():
+                nonlocal disconnect_watch
+                if disconnect_watch is not None:
+                    return await asyncio.shield(disconnect_watch)
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    mark_disconnected()
+                elif message["type"] == "http.request" and not message.get("more_body", False):
+                    disconnect_watch = asyncio.create_task(watch_disconnect())
+                return message
+
+            async def relay(fn, *args, receiving=False):
                 # ASGI receive/send belong to Uvicorn's loop. Only SDK work moves;
                 # no socket, queue, cache, client or authentication session is copied.
                 fallback = {"type": "http.disconnect"} if receiving else None
@@ -73,14 +135,13 @@ class TransportHost:
                     future.cancel()
                 try:
                     result = await asyncio.wrap_future(future)
-                    if (sending and args[0].get("type") == "http.response.body"
-                            and not args[0].get("more_body", False) and not disconnected.is_set()):
-                        lease.response_complete = True
+                    if receiving and result.get("type") == "http.disconnect":
+                        mark_disconnected()
                     return result
                 except OSError:
                     # ASGI servers report closed client sockets from send().
                     # Finish SDK cleanup instead of abandoning its session task.
-                    disconnected.set()
+                    mark_disconnected()
                     return fallback
                 except asyncio.CancelledError:
                     if disconnected.is_set():
@@ -102,17 +163,19 @@ class TransportHost:
                 generation.leases.add(lease)
                 token = request_disconnected.set(disconnected)
                 lease_token = request_lease.set(lease)
+                parser_token = parser_admission.set(release_parser)
                 try:
                     application = app() if dynamic else app
-                    await application(scope, lambda: relay(receive, receiving=True),
-                                      lambda message: relay(send, message, sending=True))
+                    await application(scope, lambda: relay(inbound, receiving=True),
+                                      lambda message: relay(outbound, message))
                 finally:
+                    parser_admission.reset(parser_token)
                     request_lease.reset(lease_token)
                     request_disconnected.reset(token)
                     generation.requests.discard(task)
                     generation.leases.discard(lease)
                     self._worker.finish_request(lease)
-                    self._permits.release()
+                    release_parser()
 
             try:
                 operation = execute()
@@ -120,7 +183,10 @@ class TransportHost:
                     future = asyncio.run_coroutine_threadsafe(operation, loop)
                 except RuntimeError:
                     operation.close()
-                    return await JSONResponse({"error": "MCP is stopping"}, status_code=503)(scope, receive, send)
+                    # A recovery can retire the owner between admission and
+                    # cross-loop submission. No handler started; retry admission.
+                    release_parser()
+                    return False
                 forwarded = asyncio.wrap_future(future)
                 forwarded.add_done_callback(lambda done: None if done.cancelled() else done.exception())
                 try:
@@ -128,10 +194,10 @@ class TransportHost:
                     # the HTTP caller leaves. Raw cancellation skips that cleanup.
                     accepted = await asyncio.shield(forwarded)
                     if accepted is False:
-                        return await JSONResponse({"error": "MCP is recovering", "executed": False},
-                            status_code=503)(scope, receive, send)
+                        release_parser()
+                        return False
                 except asyncio.CancelledError:
-                    disconnected.set()
+                    mark_disconnected()
                     with lock:
                         abandoned_relays = tuple(relays)
                         if not started:
@@ -142,11 +208,22 @@ class TransportHost:
                         future.cancel()
                     raise
             finally:
+                if disconnect_watch is not None:
+                    disconnect_watch.cancel()
+                    try:
+                        await disconnect_watch
+                    except asyncio.CancelledError:
+                        pass
                 with lock:
                     if not started:
                         # A disconnected client must not queue a write for later.
                         cancelled = True
-                        self._permits.release()
+                if not started:
+                    release_parser()
+        async def bridge(scope, receive, send):
+            while await dispatch(scope, receive, send) is False:
+                # Retry only a dispatch race: no application or mutation ran.
+                pass
         return _Endpoint(bridge)
 
 

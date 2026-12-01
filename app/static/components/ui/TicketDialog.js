@@ -76,9 +76,9 @@ export default {
                     uploading: false, upErr: "", upNow: null, upElapsed: 0,
                     dragOver: false, dragInEditor: false,
                     // 편집 가능 필드 — Jira 가 답한 것만 편집 UI 를 연다(추측 금지).
-                    emeta: null, descEdit: false, descBusy: false, descErr: "",
+                    emeta: null, descEdit: false, descPreparing: false, descBusy: false, descErr: "",
                     // 본문 편집을 시작한 시점의 본문 + 그 뒤 남이 고쳤는가
-                    descBase: "", descConflict: false,
+                    descBase: "", descInitial: "", descConflict: false,
                     // 상태 전이 팝업
                     stOpen: false, stInfo: null, stErr: "", stPick: null,
                     err: "", expanded: false, zoom: null, zoomLoading: false,
@@ -103,9 +103,13 @@ export default {
     this._cacheUpdated = (event) => {
       const { path, value } = event.detail || {};
       const base = '/api/ticket/' + encodeURIComponent(this.keyId);
-      if (path === base && (!this.descEdit || event.detail.removed)) {
+      if (path === base && !this.descEdit) {
         this.v = value;
-        if (event.detail.removed) this.err = '티켓이 삭제되었거나 접근 권한이 없습니다.';
+      }
+      if (path === base && event.detail.removed) {
+        const message = '티켓이 삭제되었거나 접근 권한이 없습니다. 작성 중인 내용은 보존했습니다.';
+        if (this.descEdit) this.descErr = message;
+        else this.err = message;
       }
       const commentsPath = '/api/issue/' + encodeURIComponent(this.keyId) + '/comments';
       if (path === commentsPath && !this.editingId && this.commentStartAt === 0) {
@@ -203,6 +207,8 @@ export default {
     loadTiptap().catch(() => { /* CDN 차단 등 — 실제 사용 시 에러 표시 */ });
   },
   unmounted() {
+    this.stopWatchDesc();
+    this._descEditId = (this._descEditId || 0) + 1;
     this._commentPageAbort?.abort(); this._enrichmentAbort?.abort();
     window.removeEventListener('api-cache-updated', this._cacheUpdated);
     window.removeEventListener('cache-policy-changed', this._cachePolicy);
@@ -365,7 +371,14 @@ export default {
     myComp() { return (this.v && this.v.components && this.v.components[0]) || null; },
   },
   watch: {
-    keyId() { this.load(); },
+    keyId() {
+      this.descEdit = false; this.descPreparing = false; this.descErr = ""; this.stopWatchDesc();
+      this._descEditId = (this._descEditId || 0) + 1;
+      this.sumEdit = false;
+      this._sumEditId = (this._sumEditId || 0) + 1;
+      this.sumBusy = this.descBusy = false;
+      this.load();
+    },
     v() { this.$nextTick(() => { this.augment(); this.posCollapse(); this.acknowledgeDisplayedUpdates(); }); },
     comments() { this.$nextTick(() => { this.augment(); this.posCollapse(); this.acknowledgeDisplayedUpdates(); }); },
     pdesc() { this.$nextTick(this.augment); },        // 상위 설명 렌더 후(확대버튼·뱃지 주입)
@@ -721,36 +734,40 @@ export default {
       const key = this.keyId;
       api.ticket(key, true).then((v) => { if (this.keyId === key && v) this.v = v; }).catch(() => {});
     },
-    /** 본문 편집 열기 — **열기 직전에 본문을 다시 받는다.**
-     *  화면에 떠 있던 본문은 이 창을 연 시점의 것이라, 그 사이 남이 고쳤으면 낡은 글 위에
-     *  저장하게 되고 남의 수정이 조용히 사라진다. 못 받으면 지금 화면의 본문으로 연다
-     *  (편집 자체를 막을 이유는 없다 — 저장할 때 다시 실패하면 그때 알린다). */
+    /** 최신 본문을 확인한 뒤에만 편집한다. 이 준비는 히스토리와 독립적이다. */
     async startDescEdit() {
-      if (this.largeDescription(this.v)) return;
+      if (!this.v || this.descEdit || this.descPreparing || this.largeDescription(this.v)) return;
+      const key = this.keyId, editId = this._descEditId = (this._descEditId || 0) + 1;
       this.descErr = ""; this.descConflict = false;
+      this.descPreparing = true;
+      const current = () => this.keyId === key && this._descEditId === editId && this.descPreparing;
       try {
-        const v = await api.ticket(this.keyId, true);      // 캐시 건너뛰기 — 기준이 낡으면 안 된다
-        if (v && this.v && v.descriptionHtml !== undefined) {
-          if (this.largeDescription(v)) { this.v = v; return; }
-          this.v.descriptionHtml = v.descriptionHtml;
-          this.v.descriptionEditHtml = v.descriptionEditHtml;
-          this.v.descriptionSections = v.descriptionSections;
-        }
-      } catch (e) { /* 지금 화면의 본문으로 연다 */ }
-      // 이 순간의 본문이 **내가 고치기 시작한 기준**이다. 뒤에 이게 달라지면 남이 손댄 것.
-      this.descBase = (this.v && this.v.descriptionHtml) || "";
-      this.descEdit = true;
-      this.watchDesc();
+        const v = await api.ticket(key, true);
+        if (!current()) return;
+        if (!v || typeof v.descriptionHtml !== 'string') throw new Error('최신 설명을 확인하지 못했습니다. 다시 시도해 주세요.');
+        if (this.largeDescription(v)) throw new Error('설명이 커서 Jira에서 수정해 주세요.');
+        this.v = v;
+        this.descBase = v.descriptionHtml;
+        this.descInitial = v.descriptionEditHtml !== undefined ? v.descriptionEditHtml : this.descBase;
+        this.descEdit = true;
+        this.watchDesc();
+      } catch (e) {
+        if (current()) this.descErr = e?.message || '최신 설명을 불러오지 못했습니다. 다시 시도해 주세요.';
+      } finally {
+        if (this.keyId === key && this._descEditId === editId) this.descPreparing = false;
+      }
     },
     /** 편집 중 본문이 남에 의해 바뀌었는지 지켜본다. 서버가 알려 줄 방법이 없어 주기적으로 묻되,
      *  간격을 넓게 둔다 — prod 는 상류가 한 줄(SSO 세션)이라 잦은 조회가 다른 요청을 밀어낸다.
      *  한 번 알리면 멈춘다(같은 말을 반복할 이유가 없다). */
     watchDesc() {
       this.stopWatchDesc();
+      const key = this.keyId, editId = this._descEditId;
       this._descT = setInterval(async () => {
         if (!this.descEdit) { this.stopWatchDesc(); return; }
         try {
-          const v = await api.ticket(this.keyId, true);
+          const v = await api.ticket(key, true);
+          if (!this.descEdit || this.keyId !== key || this._descEditId !== editId) return;
           if (!v || v.descriptionHtml === undefined) return;
           if ((v.descriptionHtml || "") !== this.descBase) {
             this.descConflict = true;
@@ -868,6 +885,9 @@ export default {
         this.editingId = null; this.editInitial = ""; this.editErr = "";
         this.kidTypes = []; this.adding = false; this.ncErr = ""; this.emeta = null;
       }
+      // Permissions are a small independent request. A slow description or
+      // timeline must not postpone learning which fields can be edited.
+      this._loadDialogPanel('editmeta', key, my, quiet);
 
       // ★ 본문(description)을 **가장 먼저** 큐에 넣는다 — 상류가 직렬(prod SSO)일 땐 먼저 보낸 게 먼저
       //   처리된다. 전엔 본문을 맨 마지막에 await 해, 사용자가 제일 먼저 읽는 본문이 다른 패널 8개 뒤로
@@ -875,7 +895,11 @@ export default {
       let detailLoaded = false;
       const vp = api.ticket(key, force).then((v) => {          // force=강제면 서버 캐시도 건너뜀
         if (!fresh()) return;
-        this.v = v;
+        if (this.descEdit && this.v) {
+          if (v?.descriptionHtml !== this.descBase) this.descConflict = true;
+          const {descriptionHtml, descriptionEditHtml, descriptionSections} = this.v;
+          this.v = {...v, descriptionHtml, descriptionEditHtml, descriptionSections};
+        } else this.v = v;
         detailLoaded = !!v;
         this.err = "";
         this._updateDetailReady = !!v;
@@ -894,18 +918,21 @@ export default {
         }
       }).catch((e) => {
         if (fresh()) {
+          if (this.descEdit && this.v) {
+            this.descErr = e.message || '연결을 확인하고 있습니다. 작성 중인 내용은 보존했습니다.';
+            return;
+          }
           if ([403, 404].includes(e?.status)) this.v = null;
           this.err = e && e.message === "HTTP 404" ? "티켓을 찾을 수 없습니다: " + key : (e.message || "불러오기 실패");
         }
       });
 
-      // 본문을 먼저 큐에 넣어 prod 직렬 SSO에서도 읽을 내용을 최우선으로 둔다.
-      await vp;                                          // 1순위: 티켓정보·설명·일정
-      if (!fresh() || !this.v) return false;
-      // 편집 권한을 가장 먼저, 그 뒤 보조 패널을 우선순위 순으로 **모두 출발**시킨다. 어느 하나도
-      // 다음 요청의 시작을 막지 않고, 각 패널은 자기 성공/오류 상태만 갱신한다.
-      DIALOG_PANEL_ORDER.forEach((name) => this._loadDialogPanel(name, key, my, quiet));
+      // Detail gets its queue position first; every panel then advances independently.
+      // Even a held detail response must not prevent permission/history recovery.
+      DIALOG_PANEL_ORDER.filter(name => name !== 'editmeta').forEach((name) => this._loadDialogPanel(name, key, my, quiet));
       this.loadTimeline(key, my);
+      await vp;
+      if (!fresh() || !this.v) return false;
 
       // 유휴 시 이 티켓의 편집 팝업(담당/보고 기본·상태 전이)·전역 기본목록을 미리 데운다(로그인 상태).
       if (fresh()) api.warmTicket(key);  // 전역 FieldEdit 목록은 AppRoot가 화면 데이터와 독립적으로 준비
@@ -997,43 +1024,55 @@ export default {
     /** 제목(summary) 인라인 수정 — editmeta 에 summary 가 있을 때만(권한). Enter 저장 / Esc 취소. */
     startSumEdit() {
       if (!this.v || !this.fmeta("summary") || this.sumBusy) return;
+      this._sumEditId = (this._sumEditId || 0) + 1;
       this.sumDraft = this.v.summary || "";
       this.sumErr = ""; this.sumEdit = true;
       this.$nextTick(() => { const el = this.$refs.sumInput; if (el) { el.focus(); el.select(); } });
     },
     async cancelDescEdit() {
+      const key = this.keyId, editId = this._descEditId;
       const editor = this.$refs.ded;
       if (editor && await editor.flushDraft() === false) return;
-      this.descEdit = false; this.stopWatchDesc();
+      if (this.keyId !== key || this._descEditId !== editId) return;
+      this.descEdit = false; this.descPreparing = false; this.descErr = ""; this.stopWatchDesc();
+      this._descEditId = (this._descEditId || 0) + 1;
     },
     cancelSumEdit() { this.sumEdit = false; this.sumErr = ""; },
     async saveSum() {
+      const key = this.keyId, editId = this._sumEditId;
+      const current = () => this.keyId === key && this._sumEditId === editId;
       const s = (this.sumDraft || "").trim();
       if (!s) { this.sumErr = "제목을 입력하세요."; return; }
       if (this.v && s === this.v.summary) { this.sumEdit = false; return; }   // 변경 없음
       this.sumBusy = true; this.sumErr = "";
       try {
-        const r = await api.updateFields(this.tk, { summary: s });
+        const r = await api.updateFields(key, { summary: s });
         if (r && r.ok === false) throw new Error(r.error || "저장 실패");
+        if (!current()) return;
         if (this.v) this.v.summary = s;         // 낙관적 즉시 반영(그 뒤 onFieldSaved 가 재조회)
         this.sumEdit = false;
         this.onFieldSaved();
       } catch (e) {
-        this.sumErr = (e && e.message) || "저장 실패";
-      } finally { this.sumBusy = false; }
+        if (current()) this.sumErr = (e && e.message) || "저장 실패";
+      } finally { if (current()) this.sumBusy = false; }
     },
     /** 본문 저장 — 에디터가 이미지 업로드까지 끝낸 HTML 을 준다. 실패는 **던져야** 에디터가
      *  올린 이미지를 되돌린다(조용히 삼키면 첨부만 남는다). */
     async saveDesc(html) {
+      const key = this.keyId, editId = this._descEditId;
+      const current = () => this.keyId === key && this._descEditId === editId;
       this.descBusy = true; this.descErr = "";
       try {
-        const r = await api.updateFields(this.tk, { descriptionHtml: html });
+        const r = await api.updateFields(key, { descriptionHtml: html });
         if (r && r.ok === false) throw new Error(r.error || "저장 실패");
       } catch (e) {
-        this.descBusy = false;
-        this.descErr = (e && e.message) || "저장 실패";
+        if (current()) {
+          this.descBusy = false;
+          this.descErr = (e && e.message) || "저장 실패";
+        }
         throw e;
       }
+      if (!current()) return;
       this.descBusy = false; this.descEdit = false; this.stopWatchDesc();
       this.onFieldSaved();
     },
@@ -1702,6 +1741,12 @@ export default {
 
           <!-- 본문 편집 — 설명이 비었든 영역이 여럿이든 **한 자리**에서 연다.
                분기마다 버튼을 달면 어떤 티켓에선 보이고 어떤 티켓에선 안 보인다(실제로 그랬다). -->
+          <div v-if="descPreparing" class="muted tkt-desc-preparing" role="status">
+            최신 설명을 불러오는 중… <button class="cmt-ed-btn ghost" @click="cancelDescEdit">취소</button>
+          </div>
+          <div v-else-if="descErr && !descEdit" class="tkt-cmt-err" role="alert">
+            {{ descErr }} <button class="cmt-ed-btn ghost" @click="startDescEdit">다시 시도</button>
+          </div>
           <div v-if="descEdit" class="tkt-desc-edit">
             <div class="tkt-sec-t">설명 편집</div>
             <!-- 편집을 시작한 뒤 **남이 본문을 바꿨다.** 자동으로 합치지 않는다 — 두 글을 기계가
@@ -1713,9 +1758,9 @@ export default {
             <!-- 댓글과 **같은 에디터** — 여기만 다른 편집기를 쓰면 표·코드·이미지 붙여넣기가
                  되는 곳과 안 되는 곳이 생긴다. 저장은 이 화면이 소유한다(버튼이 둘이면 안 된다). -->
             <CommentEditor ref="ded" :ticket-key="tk" :mention-users="mentionUsers"
-                           :initial="v.descriptionEditHtml !== undefined ? v.descriptionEditHtml : v.descriptionHtml" hide-footer
+                           :initial="descInitial" hide-footer
                            sections kind="description"
-                           :submit-fn="saveDesc" @cancel="descEdit = false" />
+                           :submit-fn="saveDesc" @cancel="cancelDescEdit" />
             <div class="tkt-desc-edit-f">
               <span v-if="descErr" class="tkt-cmt-err">{{ descErr }}</span>
               <button class="cmt-ed-btn ghost" @click="$refs.ded && $refs.ded.discardDraft()">초안 삭제</button>
@@ -1731,7 +1776,7 @@ export default {
           </div>
           <div v-else-if="ownDescEmpty">
             <div class="tkt-sec-t">설명
-              <button v-if="fmeta('description')" class="sec-edit" @click="startDescEdit">수정</button>
+              <button v-if="fmeta('description')" class="sec-edit" :disabled="descPreparing" @click="startDescEdit">수정</button>
             </div>
             <div class="tkt-desc tkt-desc-box"><p class="muted">설명이 없습니다.</p></div>
           </div>
@@ -1740,7 +1785,7 @@ export default {
             <div class="tkt-sec-t">{{ sec.title || '설명' }}
               <!-- 첫 영역에만 — 영역마다 버튼이 있으면 '이 영역만 고치는 건가' 로 읽힌다.
                    실제로는 본문 전체를 한 번에 편집한다(구분선도 본문의 일부다). -->
-              <button v-if="i === 0 && fmeta('description')" class="sec-edit"
+              <button v-if="i === 0 && fmeta('description')" class="sec-edit" :disabled="descPreparing"
                       @click="startDescEdit">수정</button>
             </div>
             <!-- {N} 시스템정보 + {N} 테이블정보 는 항상 짝 → 한 행에 2단으로 -->

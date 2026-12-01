@@ -40,7 +40,7 @@ def tracking_http1_server():
         def api_response(self):
             path = urlsplit(self.path).path
             business = path.startswith("/api/test/slow-")
-            kind = "business" if business else "stream" if path == "/api/mytasks/stream" else "bounded" if "/bound-" in path else (
+            kind = "business" if business else "edit" if path == '/api/ticket/DL-1' else "stream" if path == "/api/mytasks/stream" else "bounded" if "/bound-" in path else (
                 "cancel" if self.command == "POST" else "status" if path.endswith("/status") else "history")
             gate = business_gate if business else threading.Event()
             body = json.dumps({"kind": kind, "ok": True}).encode()
@@ -110,6 +110,15 @@ def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tr
             # bodies may occupy business connections to this HTTP/1.1 origin.
             assert len(received("business", 4)) == 4
             page.evaluate("""() => {
+              window.editDone=false;
+              window.editRequest=api.ticket('DL-1',true).then(()=>editDone=true);
+            }""")
+            edit = received('edit', 1)[0]
+            assert '?fresh=1' in edit['target']
+            edit['gate'].set()
+            page.wait_for_function('editDone')
+            assert page.evaluate('businessDone') == 0, 'fresh editor read bypasses held history connections'
+            page.evaluate("""() => {
               window.streamController=new AbortController();
               window.streamDone=null;
               window.streamRequest=api.myTasksStream({},()=>{},streamController.signal).then(
@@ -136,8 +145,8 @@ def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tr
             page.wait_for_function("streamDone==='AbortError'")
             assert not received("stream")
 
-            # Control admission remains two active plus eight waiting. The
-            # eleventh request is refused before any HTTP request reaches here.
+            # Controls retain every request, including requests beyond the old
+            # eight-waiter cap, while only two response bodies run at a time.
             page.evaluate("""() => {
               window.boundDone=[];
               window.boundRequests=Array.from({length:11},(_,i)=>
@@ -145,13 +154,14 @@ def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tr
                   ()=>boundDone.push({ok:true}),
                   error=>boundDone.push({code:error.code,executed:error.executed})));
             }""")
-            page.wait_for_function("boundDone.length===1")
-            assert page.evaluate("boundDone") == [{"code": "browser_capacity", "executed": False}]
             assert len(received("bounded", 2)) == 2
-            for index in range(10):
+            assert page.evaluate("boundDone") == []
+            for index in range(11):
+                assert len(received("bounded")) <= index + 2
                 received("bounded", index + 1)[index]["gate"].set()
             page.wait_for_function("boundDone.length===11")
-            assert len(received("bounded")) == 10
+            assert len(received("bounded")) == 11
+            assert page.evaluate("boundDone.every(row=>row.ok)")
             assert len(received("business")) == 4
             assert page.evaluate("businessDone") == 0
             business_gate.set()

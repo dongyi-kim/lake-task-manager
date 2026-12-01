@@ -24,73 +24,57 @@ class BlockingProvider(Provider):
         return super().get_json(path, params)
 
 
-def test_burst_rejects_before_insert_and_cancel_retains_capacity_until_worker_exits(tmp_path):
+def test_burst_queues_without_extra_collectors_and_cancelled_runs_never_start(tmp_path):
     provider = BlockingProvider()
     engine = manager(tmp_path, provider)
-    run = engine.create(REQUEST)
+    run = engine.create(REQUEST, lightweight=True)
     assert provider.entered.wait(5)
     try:
-        for _ in range(20):
-            with pytest.raises(UpstreamBusy):
-                engine.create(REQUEST)
-        assert [item["id"] for item in engine.list()] == [run["id"]]
-        assert len(engine.workers) == len(engine.controls) == 1
-        # Repeated resume of this same worker observes it without another graph.
-        assert engine.resume(run["id"])["id"] == run["id"]
-        assert engine.cancel(run["id"])["status"] == "cancelled"
-        with pytest.raises(UpstreamBusy):
-            engine.create(REQUEST, background=False)
+        queued = [engine.create(REQUEST, lightweight=True) for _ in range(20)]
+        assert all(item['status'] == 'queued' for item in queued)
+        assert len({id(worker) for worker in engine.workers.values()}) == 1
+        for item in queued:
+            assert engine.cancel(item['id'], lightweight=True)['status'] == 'cancelled'
+        assert engine.resume(run['id'], lightweight=True)['id'] == run['id']
+        assert engine.cancel(run['id'], lightweight=True)['status'] == 'cancelled'
     finally:
         provider.release.set()
-        final = engine.wait(run["id"], 5)
-    assert final["status"] == "cancelled"
+        final = engine.wait(run['id'], 10)
+    assert final['status'] == 'cancelled'
+    assert all(engine.status(item['id'])['status'] == 'cancelled' for item in queued)
     assert engine.workers == engine.controls == {}
-    # A completed cancellation does not leave an ever-growing control registry.
-    engine.cancel(run["id"])
-    assert engine.controls == {}
-    assert engine.create(REQUEST, background=False)["status"] == "complete"
-    assert engine.workers == engine.controls == {}
+    assert engine.create(REQUEST, background=False)['status'] == 'complete'
 
 
-def test_busy_resume_preserves_checkpoint_without_loading_its_full_graph(tmp_path, monkeypatch):
+def test_queued_resume_preserves_checkpoint_without_loading_its_full_graph(tmp_path, monkeypatch):
     provider = BlockingProvider()
     provider.release.set()
     provider.fail = True
     engine = manager(tmp_path, provider)
     paused = engine.create(REQUEST, background=False)
-    assert paused["status"] == "paused"
-    before = engine.store.read(paused["id"])
+    before = engine.store.read(paused['id'])[3]
     provider.fail = False
     provider.release.clear()
     provider.entered.clear()
-    live = engine.create(REQUEST)
+    live = engine.create(REQUEST, lightweight=True)
     assert provider.entered.wait(5)
-    reads, statuses = [], []
-    original_read = engine.store.read
-    original_status = engine.store.status
-
-    def record_read(run_id, *, checkpoint_fields=None):
-        if run_id == paused["id"]:
-            reads.append(checkpoint_fields)
-        return original_read(run_id, checkpoint_fields=checkpoint_fields)
-
-    monkeypatch.setattr(engine.store, "read", record_read)
-    def record_status(run_id):
-        statuses.append(run_id)
-        return original_status(run_id)
-    monkeypatch.setattr(engine.store, "status", record_status)
+    original = engine.store.read
+    reads = []
+    def record(run_id, **kwargs):
+        if run_id == paused['id']:
+            reads.append(kwargs)
+        return original(run_id, **kwargs)
+    monkeypatch.setattr(engine.store, 'read', record)
     try:
-        with pytest.raises(UpstreamBusy):
-            engine.resume(paused["id"], background=False)
-        assert paused["id"] in statuses and reads == []
-        assert original_read(paused["id"]) == before
+        queued = engine.resume(paused['id'], lightweight=True)
+        assert queued['status'] == 'queued' and reads == []
+        assert original(paused['id'])[3] == before
     finally:
         provider.release.set()
-        engine.wait(live["id"], 5)
-    resumed = engine.resume(paused["id"], background=False)
-    assert resumed["status"] == "complete"
-    assert resumed["asOf"] == paused["asOf"]
-    assert resumed["coverage"]["issuesTotal"] == resumed["coverage"]["issuesComplete"] == 1
+        engine.wait(live['id'], 10)
+    resumed = engine.get(paused['id'])
+    assert resumed['status'] == 'complete' and resumed['asOf'] == paused['asOf']
+    assert resumed['coverage']['issuesTotal'] == resumed['coverage']['issuesComplete'] == 1
 
 
 def test_worker_setup_failure_pauses_durable_run_and_releases_synchronous_capacity(tmp_path):
@@ -143,21 +127,20 @@ def test_restart_keeps_unfinished_query_checkpoint_and_resume_collects_it(tmp_pa
     assert restarted.workers == restarted.controls == {}
 
 
-def test_synchronous_collector_also_reserves_capacity_and_releases_after_completion(tmp_path):
+def test_synchronous_collector_queues_background_work_without_another_graph(tmp_path):
     provider = BlockingProvider()
     engine = manager(tmp_path, provider)
     with ThreadPoolExecutor(max_workers=1) as executor:
         collecting = executor.submit(engine.create, REQUEST, background=False)
         assert provider.entered.wait(5)
         try:
-            with pytest.raises(UpstreamBusy):
-                engine.create(REQUEST)
-            assert len(engine.list()) == 1
+            queued = engine.create(REQUEST, lightweight=True)
+            assert queued['status'] == 'queued'
         finally:
             provider.release.set()
-        assert collecting.result(5)["status"] == "complete"
+        assert collecting.result(10)['status'] == 'complete'
+    assert engine.wait(queued['id'], 10)['status'] == 'complete'
     assert engine.workers == engine.controls == {}
-    assert engine.create(REQUEST, background=False)["status"] == "complete"
 
 
 def test_resume_does_not_restart_run_that_completed_after_status_probe(tmp_path, monkeypatch):
@@ -184,25 +167,29 @@ def test_resume_does_not_restart_run_that_completed_after_status_probe(tmp_path,
     assert engine.workers == engine.controls == {}
 
 
-def test_memory_pressure_rejects_new_runs_and_resume_before_checkpoint_mutation(tmp_path, monkeypatch):
+def test_memory_pressure_queues_new_runs_and_resume_without_loading_graphs(tmp_path, monkeypatch):
     provider = Provider()
     provider.fail = True
     engine = manager(tmp_path, provider)
     paused = engine.create(REQUEST, background=False)
-    before = engine.store.read(paused["id"])
+    checkpoint = engine.store.read(paused['id'])[3]
     calls = len(provider.calls)
-
+    recovered = threading.Event()
     def pressure():
-        raise ResourceBusy("simulated memory pressure")
-
-    monkeypatch.setattr(resource_pressure, "check", pressure)
-    with pytest.raises(ResourceBusy):
-        engine.create(REQUEST)
-    with pytest.raises(ResourceBusy):
-        engine.resume(paused["id"])
-    assert engine.store.read(paused["id"]) == before
-    assert len(engine.list(lightweight=True)) == 1
-    assert len(provider.calls) == calls
+        if not recovered.is_set():
+            raise ResourceBusy('simulated memory pressure')
+    monkeypatch.setattr(resource_pressure, 'check', pressure)
+    try:
+        fresh = engine.create(REQUEST, lightweight=True)
+        queued = engine.resume(paused['id'], lightweight=True)
+        assert fresh['status'] == queued['status'] == 'queued'
+        assert engine.store.read(paused['id'])[3] == checkpoint
+        assert len(provider.calls) == calls
+    finally:
+        provider.fail = False
+        recovered.set()
+    assert engine.wait(fresh['id'], 10)['status'] == 'complete'
+    assert engine.get(paused['id'])['status'] == 'complete'
     assert engine.workers == engine.controls == {}
 
 

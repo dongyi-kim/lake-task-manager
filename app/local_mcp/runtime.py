@@ -1,5 +1,6 @@
 """Standard MCP SDK mounted inside LTM's lifespan, with the application's live Jira client."""
 
+import asyncio
 import inspect
 import json
 import re
@@ -13,7 +14,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field, ValidationError
 from starlette.routing import Route
 
-from app.auth.base import MutationOutcomeUnknown, MutationPreflightUnavailable, PermissionDenied, QueryStateChanged, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable
+from app.auth.base import MutationOutcomeUnknown, MutationPreflightUnavailable, PermissionDenied, QueryStateChanged, RequestCancelled, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable
 from app.local_mcp.read_tools import register_reads
 from app.local_mcp.evidence_tools import register_evidence
 from app.local_mcp.hierarchy_tools import register_hierarchy
@@ -42,8 +43,8 @@ from app.local_mcp.skill_catalog import SkillCatalog
 from app.local_mcp.skill_protocol import SkillsExtension
 from app.local_mcp.authentication import (AUTH_TOOLS, CONFIG_WRITES, Authentication, AuthenticationUnavailable,
     authentication_error, error_payload, register_authentication, services_for)
-from app.local_mcp.capacity import ToolCapacityExceeded, ToolRequestCancelled, ToolLane
-from app.local_mcp.transport_host import TransportHost
+from app.local_mcp.capacity import ToolRequestCancelled, ToolLane, request_disconnected
+from app.local_mcp.transport_host import TransportHost, parser_admission
 from app.local_mcp.profiles import ADDITIVE, PROFILE_LABELS, build_profiles
 from app.local_mcp.runtime_tools import HEALTH_TOOLS, register_runtime_tools
 from app.services.workspace_config import WorkspaceConfigCommands
@@ -73,6 +74,7 @@ class LocalMcpRuntime:
         self.classify_error = classify_error
         self.authentication = Authentication(self, request_login)
         self._work_lane = ToolLane(8)
+        self._write_lane = ToolLane(2)
         self._control_lane = ToolLane(2)
         self.started = False
         self.skill_catalog = SkillCatalog(include_research=include_research_skills)
@@ -151,7 +153,7 @@ class LocalMcpRuntime:
         self.profiles = build_profiles(self)
         self.transport_host = TransportHost([http for _server, http in self.profiles.values()],
             factory=self._rebuild_transport_apps,
-            quiescent=lambda: self._work_lane.quiescent and self._control_lane.quiescent)
+            quiescent=lambda: self._work_lane.quiescent and self._write_lane.quiescent and self._control_lane.quiescent)
 
     def _rebuild_transport_apps(self):
         # SDK session managers are single-use. Retain compiled tool descriptors and
@@ -218,6 +220,9 @@ class LocalMcpRuntime:
                              for name, label in PROFILE_LABELS.items()]}
 
     def _error(self, exc):
+        if isinstance(exc, RequestCancelled):
+            return {"code": "request_cancelled", "status": 499, "message": "요청이 취소되었습니다.",
+                    "retryable": False, "needLogin": False}
         if isinstance(exc, response_budget.ResponseTooLarge):
             return response_budget.error_payload(exc)
         if isinstance(exc, CacheReadPolicyError):
@@ -417,25 +422,13 @@ class LocalMcpRuntime:
 
     def register(self, fn, *, read_only, output_type=None):
         contract = schema_for(fn.__name__, output_type, read_only)
-        lane = self._control_lane if fn.__name__ in AUTH_TOOLS | HEALTH_TOOLS or fn.__name__ == "get_content_guide" else self._work_lane
+        lane = self._control_lane if fn.__name__ in AUTH_TOOLS | HEALTH_TOOLS or fn.__name__ == "get_content_guide" else (
+            self._work_lane if read_only else self._write_lane)
         policy_read = read_only and fn.__name__ not in (
             AUTH_TOOLS | HEALTH_TOOLS | LLM_TOOLS | {"get_content_guide", "get_workspace_config"})
 
-        def resource_refusal(exc):
-            return {"ok": False, "error": {
-                "code": "resource_pressure", "status": 503, "message": str(exc),
-                "retryable": True, "needLogin": False, "retryAfterSeconds": 1, "executed": False,
-                "retryWithSameMutationId": not read_only and fn.__name__ not in AUTH_TOOLS | CONFIG_WRITES | LLM_TOOLS | HEALTH_TOOLS,
-            }}
-
         def call(kwargs):
             try:
-                if lane is self._work_lane:
-                    # Recheck after dispatch, before authorization or tool work.
-                    try:
-                        resource_pressure.check()
-                    except ResourceBusy as exc:
-                        return resource_refusal(exc)
                 if policy_read:
                     # Reject contradictory options before authentication can make a request.
                     resolve_read_policy(kwargs.get("cache_mode"), force_refresh=bool(kwargs.get("fresh")))
@@ -470,26 +463,33 @@ class LocalMcpRuntime:
                 structured_content=payload, is_error=not payload["ok"],
             )
 
-        async def invoke(**kwargs):
+        def resource_ready():
             try:
-                if lane is self._work_lane:
-                    resource_pressure.check()
+                resource_pressure.check()
+                return True
+            except ResourceBusy:
+                return False
+
+        async def invoke(**kwargs):
+            # Parsing/validation has completed. Waiting for a business worker must
+            # not retain parser capacity needed by authentication or a UI write.
+            admitted = parser_admission.get()
+            if admitted is not None:
+                admitted()
+            try:
+                if lane is not self._control_lane:
+                    await resource_pressure.wait(cancelled=request_disconnected.get())
                 # Large output validation/encoding belongs to the same worker and
                 # admission lease as the operation. A finished Jira call must not
                 # free a permit and move megabytes of preparation onto the SDK loop.
-                return await lane.run(lambda: prepare(call(kwargs)))
-            except ResourceBusy as exc:
-                payload = resource_refusal(exc)
-            except ToolRequestCancelled:
+                return await lane.run(lambda: prepare(call(kwargs)),
+                                      ready=None if lane is self._control_lane else resource_ready)
+            except (ToolRequestCancelled, asyncio.CancelledError) as exc:
+                disconnected = request_disconnected.get()
+                if isinstance(exc, asyncio.CancelledError) and (disconnected is None or not disconnected.is_set()):
+                    raise
                 payload = {"ok": False, "error": {"code": "request_cancelled", "status": 499,
                     "message": "요청 연결이 종료되어 실행하지 않았습니다.", "retryable": False, "executed": False}}
-            except ToolCapacityExceeded:
-                payload = {"ok": False, "error": {
-                    "code": "rate_limited", "status": 429,
-                    "message": "LTM이 다른 요청을 처리 중입니다. 잠시 후 같은 요청으로 다시 시도해 주세요.",
-                    "retryable": True, "retryAfterSeconds": 1, "executed": False,
-                    "retryWithSameMutationId": not read_only and fn.__name__ not in AUTH_TOOLS | CONFIG_WRITES | LLM_TOOLS | HEALTH_TOOLS,
-                }}
             # Only fixed-size admission envelopes reach this path; no tool ran.
             return prepare(payload)
         invoke.__name__, invoke.__doc__ = fn.__name__, fn.__doc__

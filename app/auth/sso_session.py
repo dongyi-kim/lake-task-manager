@@ -16,14 +16,19 @@ playwright 는 prod 전용 의존(requirements-sso.txt). import 는 지연.
 """
 
 import os
+import asyncio
+import inspect
+import heapq
 import itertools
 import queue
 import re
 import sys
 import time as _time
 import weakref
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, asynccontextmanager
 from urllib.parse import urlsplit
+
+from app.infra.work_queue import request_cancelled
 
 # 같은 [auth] 메시지를 초당 여러 번 찍지 않게 — prod 는 상류가 단일 큐라 같은 401 이 연달아 온다.
 _auth_seen = {}
@@ -60,7 +65,7 @@ def _execution_finished():
         _active_executions -= 1
 
 from .base import (AuthProvider, LoginRequired, PendingUpstreamOperation,
-                   PermissionDenied, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable,
+                   PermissionDenied, RequestCancelled, SessionExpired, UpstreamBusy, UpstreamError, UpstreamUnavailable,
                    WRITE_HEADERS, PRIO_BACKGROUND, PRIO_WRITE, upstream_priority)
 from .sso_navigation import login_state, observe_login_page
 
@@ -90,20 +95,39 @@ def _response_body(response):
             pass
 
 
-class SsoSessionProvider(AuthProvider):
-    """Playwright storage_state 재사용 provider.
+async def _await(value):
+    """Allow small synchronous test doubles while production uses the async API."""
+    return await value if inspect.isawaitable(value) else value
 
-    ※ Playwright sync API 는 **스레드 안전하지 않다**(객체는 생성한 스레드에서만 사용 가능).
-      FastAPI 는 요청마다 다른 워커 스레드에서 sync 핸들러를 돌리므로, 싱글턴 provider 를
-      여러 스레드가 공유하면 'greenlet.error: Cannot switch to a different thread' 가 난다.
-      → Playwright 를 **전용 스레드**에 가두고, 모든 호출(get/json/text)을 큐로 그 스레드에
-        마샬링해 실행한다. 단일 context 라 자연히 직렬(supports_parallel=False).
+
+@asynccontextmanager
+async def _async_response_body(response):
+    response = await _await(response)
+    try:
+        yield response
+    finally:
+        try:
+            await _await(response.dispose())
+        except Exception:
+            pass
+
+
+async def _async_login_state(context):
+    state = await _await(context.storage_state())
+    state["authOrigins"] = sorted(getattr(context, "_ltm_auth_origins", ()))
+    return state
+
+
+class SsoSessionProvider(AuthProvider):
+    """Sync facade over one async Playwright owner and shared cookie jar.
+
+    Three ordinary reads, one interactive read and one serialized mutation may
+    overlap. Renewal and snapshots drain every lane before changing context.
     """
 
-    supports_parallel = False
+    supports_parallel = True
 
-    # Slow Jira is allowed to finish without growing concurrency. Queue delay
-    # and actual execution have independent finite budgets.
+    # Normal queue waits have no deadline; execution is bounded separately.
     REQUEST_TIMEOUT_MS = 120_000
     AUTH_PROBE_TIMEOUT_MS = 20_000
     START_TIMEOUT = 60  # Covers Chromium's native 30-second launch budget and context setup.
@@ -111,7 +135,7 @@ class SsoSessionProvider(AuthProvider):
     JOB_TIMEOUT = 150
     RENEW_TIMEOUT = 30
     SETTLE_GRACE_SECONDS = 60
-    MAX_QUEUED_JOBS = 32
+    MAX_PARALLEL_READS = 3
     MAX_LIVE_OWNERS = 2
 
     def __init__(self, base, store, user_agent=None):
@@ -126,7 +150,7 @@ class SsoSessionProvider(AuthProvider):
         self._ua = user_agent
         # PriorityQueue — 사용자 요청(0)이 백그라운드 갱신(1)을 앞지른다.
         # 단일 큐라 백그라운드 작업이 앞에 쌓이면 사용자의 다음 조회가 그만큼 늦어진다.
-        self._jobs = queue.PriorityQueue(maxsize=self.MAX_QUEUED_JOBS)
+        self._jobs = queue.PriorityQueue()
         self._seq = itertools.count()          # 같은 우선순위는 들어온 순서대로
         self._ready = threading.Event()
         self._broken = threading.Event()
@@ -144,8 +168,7 @@ class SsoSessionProvider(AuthProvider):
             if owners is None:
                 owners = threading.BoundedSemaphore(self.MAX_LIVE_OWNERS)
                 store._sso_provider_owners = owners
-        if not owners.acquire(blocking=False):
-            raise UpstreamBusy("이전 SSO 연결이 아직 정리 중입니다. 잠시 후 다시 시도해 주세요.")
+        owners.acquire()
         self._owner_permits = owners
         self._thread = threading.Thread(target=self._owner, name="playwright-sso", daemon=True)
         try:
@@ -161,71 +184,122 @@ class SsoSessionProvider(AuthProvider):
             raise self._start_error
 
     def _owner(self):
-        try:
-            self._loop()
-        finally:
+        async def run():
             try:
-                self._dispose()
+                await self._loop()
+            except BaseException as exc:
+                if not self._ready.is_set():
+                    self._start_error = exc
+                    self._ready.set()
+                self._mark_broken("SSO owner stopped unexpectedly")
             finally:
-                # A retired/hung thread still retains its Chromium/driver tree.
-                # Only completed owner-thread cleanup makes room for another.
-                self._owner_permits.release()
+                try:
+                    await self._dispose()
+                finally:
+                    self._owner_permits.release()
+        asyncio.run(run())
 
-    def _loop(self):
-        """이 스레드가 Playwright 객체를 소유하고, 큐로 들어온 작업만 실행한다."""
+    async def _loop(self):
+        """One asyncio owner, one shared cookie jar and bounded execution lanes.
+
+        Never cancel native requests when callers leave: a dispatched mutation
+        keeps ownership until its real response and cleanup have completed.
+        """
         try:
-            from playwright.sync_api import sync_playwright   # 지연 import
-            self._p = sync_playwright().start()
-            self._browser = _launch(self._p, headless=True)
+            from playwright.async_api import async_playwright
+            self._p = await _await(async_playwright().start())
+            self._browser = await _await(_launch(self._p, headless=True))
             ctx_kw = {"storage_state": self._state}
             if self._ua:
                 ctx_kw["user_agent"] = self._ua
-            self._context = self._browser.new_context(**ctx_kw)
-        except BaseException as e:   # noqa: BLE001 - 기동 실패를 __init__ 로 전달
-            self._start_error = e
+            self._context = await _await(self._browser.new_context(**ctx_kw))
+        except BaseException as exc:
+            self._start_error = exc
             self._ready.set()
             return
         self._ready.set()
-        while True:
-            _prio, _seq, job = self._jobs.get()
-            if job is None:
-                break
-            fn, done, box = job
-            if self._broken.is_set() or self._closed.is_set():
-                box[1] = UpstreamUnavailable(self._broken_reason or "SSO provider 사용 불가")
-                done.set()
-                continue
-            try:
-                box[0] = fn()
-            except BaseException as e:   # noqa: BLE001 - 호출자 스레드로 재전달
-                box[1] = e
-            done.set()
+        running = {}
+        priority_burst = 0
 
-    def _dispose(self):
-        """Release partial startup and retired workers on their Playwright owner thread."""
+        async def run_job(job):
+            fn, done, box = job
+            try:
+                box[0] = await _await(fn())
+            except BaseException as exc:
+                box[1] = exc
+            finally:
+                done.set()
+
+        try:
+            while True:
+                running = {task: lane for task, lane in running.items() if not task.done()}
+                if self.broken:
+                    if running:
+                        await asyncio.wait(running)
+                    return
+                selected = None
+                with self._jobs.mutex:
+                    candidates = sorted(self._jobs.queue)
+                    if priority_burst >= 8 and candidates:
+                        oldest = min(candidates, key=lambda item: item[1])
+                        candidates.remove(oldest)
+                        candidates.insert(0, oldest)
+                    for item in candidates:
+                        job = item[2]
+                        if job is None:
+                            selected = item
+                            break
+                        lane = getattr(job[0], "_sso_lane", "exclusive")
+                        if lane == "exclusive":
+                            if not running:
+                                selected = item
+                            break  # Drain running work before renewal/snapshot/relaunch.
+                        if "exclusive" in running.values():
+                            break
+                        if lane == "read" and list(running.values()).count("read") >= self.MAX_PARALLEL_READS:
+                            continue
+                        if lane == "write" and "write" in running.values():
+                            continue
+                        if lane == "interactive" and "interactive" in running.values():
+                            continue
+                        selected = item
+                        break
+                    if selected is not None:
+                        self._jobs.queue.remove(selected)
+                        heapq.heapify(self._jobs.queue)
+                        self._jobs.not_full.notify()
+                if selected is None:
+                    await asyncio.sleep(.005)
+                    continue
+                if selected[2] is None:
+                    if running:
+                        await asyncio.wait(running)
+                    return
+                priority_burst = (priority_burst + 1) % 9
+                job = selected[2]
+                running[asyncio.create_task(run_job(job))] = getattr(job[0], "_sso_lane", "exclusive")
+                selected = None
+
+        except BaseException:
+            # Wake queued callers immediately, then keep ownership of every
+            # dispatched task until its actual outcome and cleanup complete.
+            self._mark_broken("SSO dispatcher stopped unexpectedly")
+            if selected is not None and selected[2] is not None:
+                _fn, done, box = selected[2]
+                box[1] = UpstreamUnavailable(self._broken_reason)
+                done.set()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
+            raise
+
+    async def _dispose(self):
         for obj, method in ((getattr(self, "_browser", None), "close"),
                             (getattr(self, "_p", None), "stop")):
             if obj is not None:
                 try:
-                    getattr(obj, method)()
+                    await _await(getattr(obj, method)())
                 except Exception:
                     pass
-
-    def _relaunch(self):
-        """브라우저/컨텍스트만 다시 만든다. storage_state(SSO 쿠키)는 파일에서 그대로 재사용하므로
-        세션이 아직 유효하면 사용자는 아무것도 안 해도 된다. 만료됐다면 다음 호출이 401 →
-        SessionExpired 로 정상 안내된다."""
-        for obj in (getattr(self, "_context", None), getattr(self, "_browser", None)):
-            try:
-                obj.close()
-            except Exception:
-                pass
-        self._browser = _launch(self._p, headless=True)
-        # 디스크에서 다시 읽는다 — 그동안 다른 서비스가 갱신됐을 수 있다.
-        ctx_kw = {"storage_state": self._store.merged() or self._state}
-        if self._ua:
-            ctx_kw["user_agent"] = self._ua
-        self._context = self._browser.new_context(**ctx_kw)
 
     @property
     def broken(self):
@@ -234,6 +308,21 @@ class SsoSessionProvider(AuthProvider):
     @property
     def settling(self):
         return self._suspect.is_set()
+
+    def _settling_changed(self, token, active):
+        # One completed read must not hide another still-running mutation.
+        with _owner_guard:
+            pending = getattr(self, "_settling_jobs", None)
+            if pending is None:
+                pending = self._settling_jobs = set()
+            if active:
+                pending.add(token)
+            else:
+                pending.discard(token)
+            if pending:
+                self._suspect.set()
+            else:
+                self._suspect.clear()
 
     def _mark_broken(self, reason):
         """이 provider 를 격리하고 아직 실행 전인 대기 작업을 즉시 깨운다.
@@ -289,51 +378,60 @@ class SsoSessionProvider(AuthProvider):
             return False
         return isinstance(exc, TargetClosedError)
 
-    def _submit(self, fn, priority=0, wait=None, *, may_commit=False):
+    def _submit(self, fn, priority=0, wait=None, *, may_commit=False, execution_timeout=None, lane="exclusive"):
         """fn 을 Playwright 전용 스레드에서 실행하고 결과/예외를 호출자 스레드로 반환.
 
         priority: -1=쓰기 · 0=사용자 요청(기본) · 1=백그라운드 갱신. 작은 값이 먼저다.
         단일 큐라 백그라운드 작업이 앞에 쌓이면 사용자의 다음 조회가 그만큼 늦어진다
         → 낮은 우선순위로 넣어 사용자 요청이 항상 앞지르게 한다. 쓰기는 그보다도 앞이다.
         """
+        caller_cancelled = request_cancelled.get()
+        if caller_cancelled is not None and caller_cancelled.is_set():
+            raise RequestCancelled("Request cancelled before Jira dispatch")
         if self.broken:
             raise UpstreamUnavailable(self._broken_reason or "SSO provider 가 격리되었습니다.")
-        if self.settling:
-            raise UpstreamBusy("이전 Jira 요청의 완료를 확인 중입니다. 잠시 후 다시 시도해 주세요.")
         if not self._thread.is_alive():
             self._mark_broken("SSO provider 스레드가 종료되었습니다.")
             raise UpstreamUnavailable(self._broken_reason)
         done = threading.Event()
         box = [None, None]   # [result, error]
         job_lock = threading.Lock()
-        limit = wait if wait else self.JOB_TIMEOUT      # 업로드는 크기에 맞춘 한도를 받는다
-        # Explicit short deadlines still apply to queueing; a long upload must
-        # not expand how long an unstarted write can wait behind another job.
-        queue_limit = min(limit, self.QUEUE_TIMEOUT)
-        queue_deadline = _time.monotonic() + queue_limit
+        limit = execution_timeout if execution_timeout is not None else (
+            wait if wait is not None else self.JOB_TIMEOUT)
+        # Explicit caller budgets may cancel unstarted work. Upload size affects
+        # execution_timeout only, never normal queue admission.
+        queue_limit = min(wait, self.QUEUE_TIMEOUT) if wait is not None else None
+        queue_deadline = _time.monotonic() + queue_limit if queue_limit is not None else None
         job_state = {"started": False, "started_at": None, "cancelled": False, "dispatched": False,
                      "finished": False, "settling_timer": None}
 
-        def execute():
+        async def execute():
             with job_lock:
                 if job_state["cancelled"]:
                     return None
-                if _time.monotonic() >= queue_deadline:
+                if caller_cancelled is not None and caller_cancelled.is_set():
+                    job_state["cancelled"] = True
+                    raise RequestCancelled("Request cancelled before Jira dispatch")
+                if queue_deadline is not None and _time.monotonic() >= queue_deadline:
                     job_state["cancelled"] = True
                     raise UpstreamBusy("Jira 요청이 밀려 대기 시간이 지났습니다. 잠시 후 다시 시도해 주세요.")
                 job_state["started"] = True
                 job_state["started_at"] = _time.monotonic()
             _execution_started()
             try:
-                # Relaunch also belongs to the actual running budget. If its
-                # caller leaves before dispatch, it must never start a late write.
+                # Rebuild through JiraClient, after retiring this owner. Never
+                # replace a browser underneath a concurrent dispatched mutation.
                 if not self._browser.is_connected():
-                    self._relaunch()
+                    self._mark_broken("SSO 브라우저 연결이 종료되었습니다.")
+                    raise UpstreamUnavailable(self._broken_reason)
                 with job_lock:
                     if job_state["cancelled"] or self.broken:
                         raise UpstreamUnavailable("SSO 연결 복구가 중단되었습니다.")
+                    if caller_cancelled is not None and caller_cancelled.is_set():
+                        job_state["cancelled"] = True
+                        raise RequestCancelled("Request cancelled before Jira dispatch")
                     job_state["dispatched"] = True
-                value = fn()
+                value = await _await(fn())
                 box[0] = value
                 return value
             except BaseException as exc:
@@ -358,7 +456,7 @@ class SsoSessionProvider(AuthProvider):
                         timer.cancel()
                         if self._settling_timer is timer:
                             self._settling_timer = None
-                    self._suspect.clear()
+                    self._settling_changed(id(job_state), False)
                 _execution_finished()
 
         owner_ref = weakref.ref(self)
@@ -374,18 +472,46 @@ class SsoSessionProvider(AuthProvider):
                 # the end of the extra settling grace is retired automatically.
                 owner._mark_broken("Jira 요청이 완료되지 않아 SSO 연결을 격리했습니다.")
 
+        execute._sso_lane = lane
         operation = PendingUpstreamOperation(done, box)
         try:
-            self._jobs.put_nowait((priority, next(self._seq), (execute, done, box)))
+            queued_item = (priority, next(self._seq), (execute, done, box))
+            self._jobs.put_nowait(queued_item)
         except queue.Full:
             raise UpstreamBusy("Jira 요청이 많아 대기열이 가득 찼습니다. 잠시 후 다시 시도해 주세요.") from None
         if self.broken:
             # Retirement may have raced the initial health check before this enqueue.
             self._mark_broken(self._broken_reason)
-        if not done.wait(queue_limit):
+        # Default queue waits have no deadline. Explicit caller budgets still
+        # cancel unstarted work; running work retains its independent deadline.
+        queued_at = _time.monotonic()
+
+        def remove_queued():
+            with self._jobs.mutex:
+                if queued_item in self._jobs.queue:
+                    self._jobs.queue.remove(queued_item)
+                    heapq.heapify(self._jobs.queue)
+                    self._jobs.not_full.notify()
+
+        while not done.wait(.05):
+            with job_lock:
+                if job_state["started"]:
+                    break
+                if caller_cancelled is not None and caller_cancelled.is_set():
+                    job_state["cancelled"] = True
+                    box[1] = RequestCancelled("Request cancelled before Jira dispatch")
+                    remove_queued()
+                    done.set()
+                    break
+            if queue_limit is not None and _time.monotonic() - queued_at >= queue_limit:
+                break
+        if not done.is_set():
             with job_lock:
                 if not job_state["started"]:
                     job_state["cancelled"] = True
+                    remove_queued()
+                    if caller_cancelled is not None and caller_cancelled.is_set():
+                        raise RequestCancelled("Request cancelled before Jira dispatch")
                     # A healthy upload or other foreground work may legitimately own the serial
                     # worker. Queue delay proves neither transport failure nor a possible commit.
                     # The owner checks this flag under the same lock before sending anything.
@@ -399,16 +525,15 @@ class SsoSessionProvider(AuthProvider):
                     dispatched = job_state["dispatched"]
                     if expired:
                         job_state["cancelled"] = True
-                        self._suspect.set()
+                        self._settling_changed(id(job_state), True)
                         timer = threading.Timer(self.SETTLE_GRACE_SECONDS, retire_unfinished)
                         timer.daemon = True
                         self._settling_timer = job_state["settling_timer"] = timer
                         try:
                             timer.start()
                         except RuntimeError:
-                            # Resource pressure may prevent another observer
-                            # thread. Keep admission paused and preserve the
-                            # pending write handle until the real owner settles.
+                            # Preserve the live write handle and occupied lane
+                            # even when another observer thread is unavailable.
                             self._settling_timer = job_state["settling_timer"] = None
                 if expired:
                     error = UpstreamUnavailable(
@@ -426,9 +551,9 @@ class SsoSessionProvider(AuthProvider):
         return box[0]
 
     @staticmethod
-    def _response_text(resp):
+    async def _response_text(resp):
         try:
-            return resp.text() or ""
+            return await _await(resp.text()) or ""
         except Exception:
             return ""
 
@@ -487,7 +612,7 @@ class SsoSessionProvider(AuthProvider):
         return same_origin and bool(re.match(
             r"^/rest/api/(?:2|latest)/issue/[^/]+(?:/|$)", target_path, re.I))
 
-    def _probe_jira_identity_after_403(self, failed_url):
+    async def _probe_jira_identity_after_403(self, failed_url):
         """Return True(alive), False(expired), or None(transport/response unknown).
 
         This runs inside the provider's Playwright owner thread, so it calls the request context
@@ -497,17 +622,17 @@ class SsoSessionProvider(AuthProvider):
         if not self._is_jira_issue_read_url(failed_url):
             return None
         try:
-            probe = self._context.request.get(
-                self.base + "/rest/api/2/myself", timeout=self.AUTH_PROBE_TIMEOUT_MS)
+            probe = await _await(self._context.request.get(
+                self.base + "/rest/api/2/myself", timeout=self.AUTH_PROBE_TIMEOUT_MS))
         except Exception:
             return None
-        with _response_body(probe):
+        async with _async_response_body(probe):
             if probe.status in (401, 403):
                 return False
             if probe.status != 200:
                 return None
             try:
-                raw = probe.json()
+                raw = await _await(probe.json())
             except Exception:
                 return None
             if not isinstance(raw, dict):
@@ -515,7 +640,7 @@ class SsoSessionProvider(AuthProvider):
             identity = raw.get("name") or raw.get("key") or raw.get("accountId") or ""
             return bool(identity and "anonymous" not in str(identity).lower())
 
-    def _raise_read_access_error(self, resp, path, url, *, quiet=False, label="GET"):
+    async def _raise_read_access_error(self, resp, path, url, *, quiet=False, label="GET"):
         """Classify a Jira read denial without turning every per-ticket 403 into logout.
 
         401 and explicit authentication signals retain the existing recovery path.  An otherwise
@@ -524,14 +649,14 @@ class SsoSessionProvider(AuthProvider):
         fail closed as ``SessionExpired``; the app-level handler performs its own tri-state probe
         and converts a transport-unknown result to a retryable 503 rather than opening login.
         """
-        body = self._response_text(resp)
+        body = await self._response_text(resp)
         headers = self._response_headers(resp)
         auth_hint = self._has_explicit_auth_denial(headers, body)
         reason = (headers.get("x-authentication-denied-reason")
                   or headers.get("x-seraph-loginreason") or "")
         session_alive = None
         if resp.status == 403 and not auth_hint:
-            session_alive = self._probe_jira_identity_after_403(url)
+            session_alive = await self._probe_jira_identity_after_403(url)
         if resp.status == 403 and session_alive is True:
             if not quiet:
                 _auth_log(f"[permission] {label} 403 {path}")
@@ -546,34 +671,35 @@ class SsoSessionProvider(AuthProvider):
             else "인증 상태를 확인하지 못했습니다.")
         raise SessionExpired(f"HTTP {resp.status} on {path} — {detail}")
 
-    def _fetch(self, path, params, as_text, quiet=False):
+    async def _fetch(self, path, params, as_text, quiet=False):
         # Playwright 스레드에서 실행 — body 추출(json()/text())도 반드시 이 스레드에서.
         # path 가 절대 URL(http…)이면 그대로(Confluence 등 별도 호스트), 아니면 jira base + path.
         url = path if path.startswith(("http://", "https://")) else self.base + path
-        with _response_body(self._context.request.get(
+        async with _async_response_body(self._context.request.get(
                 url, params=params or {}, timeout=self.REQUEST_TIMEOUT_MS)) as resp:
             if resp.status in (401, 403):
-                self._raise_read_access_error(resp, path, url, quiet=quiet)
+                await self._raise_read_access_error(resp, path, url, quiet=quiet)
             if resp.status >= 500:
                 raise UpstreamUnavailable(f"HTTP {resp.status} on {path} — Jira 서버 응답 오류")
-            return resp.text() if as_text else resp.json()
+            return await _await(resp.text()) if as_text else await _await(resp.json())
 
     def get_json(self, path, params=None, priority=None, quiet=False):
         if priority is None:
             priority = upstream_priority()      # 백그라운드 갱신은 사용자 요청 뒤로
-        return self._submit(lambda: self._fetch(path, params, False, quiet=quiet), priority)
+        lane = "interactive" if priority <= PRIO_WRITE else "read"
+        return self._submit(lambda: self._fetch(path, params, False, quiet=quiet), priority, lane=lane)
 
-    def _xsrf_cookie(self, url):
+    async def _xsrf_cookie(self, url):
         """이 도메인의 XSRF 토큰 쿠키 값(없으면 None). 멀티파트는 이 값을 쿼리로도 보내야 한다."""
         try:
-            for c in self._context.cookies(url):
+            for c in await _await(self._context.cookies(url)):
                 if c.get("name") in ("atl.xsrf.token", "atlassian.xsrf.token") and c.get("value"):
                     return c["value"]
         except Exception:
             pass
         return None
 
-    def _xsrf_headers(self, url, multipart=False):
+    async def _xsrf_headers(self, url, multipart=False):
         """이 URL(도메인)에 맞는 XSRF 쓰기 헤더. multipart=True 면 Content-Type 을 뺀다
         (멀티파트 인코더가 boundary 와 함께 직접 지정 — 여기서 넣으면 boundary 누락).
 
@@ -596,12 +722,12 @@ class SsoSessionProvider(AuthProvider):
         if origin:
             headers["Origin"] = origin
             headers["Referer"] = origin + "/"     # same-origin 판정용(경로는 무관)
-        tok = self._xsrf_cookie(url)
+        tok = await self._xsrf_cookie(url)
         if tok:
             headers["X-Atlassian-Token"] = tok        # 쿠키가 있으면 double-submit 도
         return headers
 
-    def _write(self, method, path, json_body, params, want_json=True):
+    async def _write(self, method, path, json_body, params, want_json=True):
         """쓰기(POST/PUT/DELETE) 공통 — XSRF 헤더 + JSON 명시 직렬화 + 진단 예외.
         편집 기능이 전부 이 경로를 탄다. 제품(Jira/Confluence/Bitbucket) 구분 없이 동일."""
         import json as _json
@@ -609,16 +735,16 @@ class SsoSessionProvider(AuthProvider):
         check_create_body(method, path, json_body)
         url = path if path.startswith(("http://", "https://")) else self.base + path
         fn = getattr(self._context.request, method)     # post/put/delete
-        kw = {"params": params or {}, "headers": self._xsrf_headers(url), "timeout": self.REQUEST_TIMEOUT_MS}
+        kw = {"params": params or {}, "headers": await _await(self._xsrf_headers(url)), "timeout": self.REQUEST_TIMEOUT_MS}
         if json_body is not None:
             kw["data"] = _json.dumps(json_body)          # data=dict 인코딩 어긋남 방지 → 명시 직렬화
-        with _response_body(fn(url, **kw)) as resp:
+        async with _async_response_body(fn(url, **kw)) as resp:
             if resp.status >= 400:
                 # ★ 401 도 **본문을 읽고 나서** 판단한다. 예전엔 본문 없이 '세션 만료' 로 단정했는데,
                 #   첨부 업로드의 401 은 XSRF 거절일 때도 있어(Jira 는 이유를 본문에 적는다)
                 #   화면에는 '401 저장 실패' 만 뜨고 진짜 이유는 아무 데도 안 남았다.
                 try:
-                    body = resp.text()
+                    body = await _await(resp.text())
                 except Exception:
                     body = ""
                 hdrs = ""
@@ -644,7 +770,7 @@ class SsoSessionProvider(AuthProvider):
             if not want_json:
                 return resp.status
             try:
-                return resp.json()
+                return await _await(resp.json())
             except Exception:
                 return {}                                    # 204 No Content 등
 
@@ -653,18 +779,18 @@ class SsoSessionProvider(AuthProvider):
     def post_json(self, path, json_body=None, params=None):
         return self._submit(
             lambda: self._write("post", path, json_body, params), PRIO_WRITE,
-            may_commit=True)
+            may_commit=True, lane="write")
 
     def put_json(self, path, json_body=None, params=None):
         return self._submit(
             lambda: self._write("put", path, json_body, params), PRIO_WRITE,
-            may_commit=True)
+            may_commit=True, lane="write")
 
     def delete(self, path, params=None):
         return self._submit(lambda: self._write("delete", path, None, params, want_json=False),
-                            PRIO_WRITE, may_commit=True)
+                            PRIO_WRITE, may_commit=True, lane="write")
 
-    def _write_multipart(self, path, field, filename, data, content_type):
+    async def _write_multipart(self, path, field, filename, data, content_type):
         """멀티파트 단일 파일 업로드 — Playwright context.request.post(multipart=...).
         multipart 는 필드명→{name,mimeType,buffer} dict. XSRF 는 Content-Type 없는 헤더로."""
         url = path if path.startswith(("http://", "https://")) else self.base + path
@@ -675,17 +801,17 @@ class SsoSessionProvider(AuthProvider):
         #   업로드는 파일 본문을 다 읽기 전에 통과 여부를 정해야 해서, 폼 필드가 아닌 URL 에서
         #   토큰을 찾는다. 그래서 JSON 쓰기(코멘트 등)는 멀쩡한데 첨부만 'XSRF check failed' 였다.
         #   토큰 쿠키가 없으면(비브라우저 세션) 파라미터 없이 no-check 만으로 간다.
-        tok = self._xsrf_cookie(url)
+        tok = await self._xsrf_cookie(url)
         params = {"atl_token": tok} if tok else {}
         # ★ Playwright 의 request 타임아웃 기본값은 **30초**다. 12MB 짜리 첨부가 사내망에서
         #   그 안에 안 올라가 'Timeout 30000ms exceeded' 로 죽었다(리포트된 버그).
         #   업로드 시간은 파일 크기에 비례하므로 크기로 정한다 — 최소 2분, 1MB 당 +20초,
         #   상한 15분. 실행 예산은 여기에 맞추되 큐 대기는 QUEUE_TIMEOUT으로 따로 제한한다.
         up_timeout = self._upload_timeout_ms(len(data or b""))
-        with ExitStack() as responses:
-            resp = responses.enter_context(_response_body(self._context.request.post(
+        async with AsyncExitStack() as responses:
+            resp = await responses.enter_async_context(_async_response_body(self._context.request.post(
                 url, multipart=body, params=params, timeout=up_timeout,
-                headers=self._xsrf_headers(url, multipart=True))))
+                headers=await _await(self._xsrf_headers(url, multipart=True)))))
             if resp.status in (401, 403, 404):
                 # 한 번은 **순수 no-check 로만** 다시 던져 본다.
                 # 우리 기본 헤더는 브라우저처럼 보이게 꾸민다(Origin/Referer/XHR + 쿠키의 xsrf 토큰 echo).
@@ -695,15 +821,15 @@ class SsoSessionProvider(AuthProvider):
                 from .base import MULTIPART_HEADERS
                 print(f"[upload] {resp.status} — no-check 단독 헤더로 1회 재시도: {path}",
                       file=sys.stderr, flush=True)
-                responses.close()  # Release the rejected body before dispatching the retry.
-                resp = responses.enter_context(_response_body(self._context.request.post(
+                await responses.aclose()  # Release the rejected body before dispatching the retry.
+                resp = await responses.enter_async_context(_async_response_body(self._context.request.post(
                     url, multipart=body, timeout=up_timeout, headers=dict(MULTIPART_HEADERS))))
             if resp.status >= 400:
                 # ★ 401 도 **본문을 읽고 나서** 판단한다. 예전엔 본문 없이 '세션 만료' 로 단정했는데,
                 #   첨부 업로드의 401 은 XSRF 거절일 때도 있어(Jira 는 이유를 본문에 적는다)
                 #   화면에는 '401 저장 실패' 만 뜨고 진짜 이유는 아무 데도 안 남았다.
                 try:
-                    body = resp.text()
+                    body = await _await(resp.text())
                 except Exception:
                     body = ""
                 hdrs = ""
@@ -724,7 +850,7 @@ class SsoSessionProvider(AuthProvider):
                         f"HTTP {resp.status} on {path} — {(body or 'Jira 서버 응답 오류')[:200]}")
                 raise UpstreamError(resp.status, path, body)
             try:
-                return resp.json()
+                return await _await(resp.json())
             except Exception:
                 return {}
 
@@ -737,40 +863,42 @@ class SsoSessionProvider(AuthProvider):
 
     def post_multipart(self, path, filename, data, content_type=None, field="file", params=None):
         # params 는 첨부 업로드에선 쓰지 않으나 인터페이스 통일용으로 받는다.
-        # Upload execution can take up to 15 minutes plus cleanup. Unstarted
-        # uploads retain the same queue bound as ordinary writes.
+        # Uploads queue normally, with a size-dependent execution budget.
         return self._submit(lambda: self._write_multipart(path, field, filename, data, content_type),
                             PRIO_WRITE,
-                            wait=self._upload_timeout_ms(len(data or b"")) / 1000 + 30,
-                            may_commit=True)
+                            execution_timeout=self._upload_timeout_ms(len(data or b"")) / 1000 + 30,
+                            may_commit=True, lane="write")
 
     def get_text(self, path, params=None):
-        return self._submit(lambda: self._fetch(path, params, True))
+        priority = upstream_priority()
+        return self._submit(lambda: self._fetch(path, params, True), priority,
+                            lane="interactive" if priority <= PRIO_WRITE else "read")
 
     def web_form(self, path, fields=None, *, may_commit=False):
         from .web_forms import FormTransportUnavailable, check_html_size, form_request, form_response, identity_response
         url, headers, body = form_request(self.base, path, fields, may_commit)
 
-        def do():
-            def identity_probe():
+        async def do():
+            async def identity_probe():
                 try:
-                    with _response_body(self._context.request.get(
+                    async with _async_response_body(self._context.request.get(
                             self.base + "/rest/api/2/myself", timeout=self.AUTH_PROBE_TIMEOUT_MS,
                             max_redirects=0, max_retries=0)) as response:
                         return identity_response(response.status,
-                                                 response.json() if response.status == 200 else None)
+                                                 await _await(response.json()) if response.status == 200 else None)
                 except Exception:
                     return None
 
             try:
-                with _response_body(self._context.request.fetch(
+                async with _async_response_body(self._context.request.fetch(
                         url, method="GET" if body is None else "POST", data=body, headers=headers,
                         timeout=self.REQUEST_TIMEOUT_MS, max_redirects=0, max_retries=0)) as response:
                     length = response.headers.get("content-length", "")
                     if length.isdigit():
                         check_html_size(int(length))
+                    identity = await identity_probe() if response.status == 403 else None
                     return form_response(self.base, response.status, response.headers,
-                                         response.body(), identity_probe)
+                                         await _await(response.body()), lambda: identity)
             except (SessionExpired, PermissionDenied, UpstreamUnavailable):
                 raise
             except Exception as exc:
@@ -780,33 +908,33 @@ class SsoSessionProvider(AuthProvider):
                 raise FormTransportUnavailable(timeout=self._is_transport_error(exc)) from None
 
         return self._submit(do, PRIO_WRITE if body is not None else upstream_priority(),
-                            may_commit=may_commit)
+                            may_commit=may_commit, lane="write" if body is not None else "read")
 
-    def _fetch_bytes(self, path, params):
+    async def _fetch_bytes(self, path, params):
         # 이미지/첨부 프록시 — 인증된 브라우저 컨텍스트로 받아 바이트 반환. 절대 URL 도 허용.
         url = path if path.startswith(("http://", "https://")) else self.base + path
-        with _response_body(self._context.request.get(
+        async with _async_response_body(self._context.request.get(
                 url, params=params or {}, timeout=self.REQUEST_TIMEOUT_MS)) as resp:
             if resp.status in (401, 403):
-                self._raise_read_access_error(resp, path, url, label="GET(bytes)")
+                await self._raise_read_access_error(resp, path, url, label="GET(bytes)")
             if resp.status >= 500:
                 raise UpstreamUnavailable(f"HTTP {resp.status} on {path} — Jira 서버 응답 오류")
-            return resp.body(), resp.headers.get("content-type")
+            return await _await(resp.body()), resp.headers.get("content-type")
 
     def _diag_write(self, url):
         """[dev 진단] 이 URL 에 대해 실제로 보낼 XSRF 헤더 + 그 도메인 쿠키 이름들.
         값은 마스킹. atl.xsrf.token 이 있는지, 어떤 X-Atlassian-Token 을 보내는지 확인용."""
-        def do():
+        async def do():
             names, xsrf_cookie = [], None
             try:
-                for c in self._context.cookies(url):
+                for c in await _await(self._context.cookies(url)):
                     nm = c.get("name", "")
                     names.append(nm)
                     if nm in ("atl.xsrf.token", "atlassian.xsrf.token"):
                         xsrf_cookie = nm
             except Exception as e:
                 return {"error": f"cookies() 실패: {e}"}
-            h = self._xsrf_headers(url)
+            h = await _await(self._xsrf_headers(url))
             token = h.get("X-Atlassian-Token", "")
             return {"url": url, "cookie_names": names,
                     "xsrf_cookie_found": xsrf_cookie or "(없음)",
@@ -818,7 +946,7 @@ class SsoSessionProvider(AuthProvider):
         return self._submit(do)
 
     def get_bytes(self, path, params=None):
-        return self._submit(lambda: self._fetch_bytes(path, params))
+        return self._submit(lambda: self._fetch_bytes(path, params), lane="read")
 
     def storage_state_snapshot(self):
         """Capture the current rolling cookies on the Playwright owner thread.
@@ -826,10 +954,10 @@ class SsoSessionProvider(AuthProvider):
         BrowserContext objects are not thread-safe.  The caller may persist the returned plain
         dict, but must generation-fence it against a concurrent login/provider replacement.
         """
-        def capture():
+        async def capture():
             if self._closed.is_set() or self._broken.is_set():
                 raise UpstreamUnavailable("SSO provider가 교체되어 세션 상태 저장을 건너뜁니다.")
-            return login_state(self._context)
+            return await _async_login_state(self._context)
 
         return self._submit(capture, PRIO_BACKGROUND)
 
@@ -847,8 +975,8 @@ class SsoSessionProvider(AuthProvider):
         targets: [(base, [probe_path…]), …]. 하나라도 새로 인증되면 갱신된 storage_state 를
         save_cb(state) 로 넘긴다(디스크 저장은 호출부 몫). 반환: 새로 인증된 게 있으면 True.
         """
-        def do():
-            page = self._context.new_page()          # headless → 화면에 안 뜬다
+        async def do():
+            page = await _await(self._context.new_page())          # headless → 화면에 안 뜬다
             observe_login_page(page)
             renewed = False
             try:
@@ -856,34 +984,34 @@ class SsoSessionProvider(AuthProvider):
                     b = (base or "").rstrip("/")
                     if not b:
                         continue
-                    if service_probe(self._context, b, paths)[0]:
+                    if (await _async_service_probe(self._context, b, paths))[0]:
                         renewed = True               # 앱 창만 오래된 쿠키를 가진 경우에도 성공
                         continue                     # 이미 살아 있으면 건드리지 않는다
                     try:
-                        page.goto(b, wait_until="domcontentloaded", timeout=10000)
+                        await _await(page.goto(b, wait_until="domcontentloaded", timeout=10000))
                         try:
-                            page.wait_for_load_state("networkidle", timeout=2000)
+                            await _await(page.wait_for_load_state("networkidle", timeout=2000))
                         except Exception:
                             pass                     # 아이들 안 돼도 아래 프로브로 판정
                     except Exception:
                         continue
-                    if service_probe(self._context, b, paths)[0]:
+                    if (await _async_service_probe(self._context, b, paths))[0]:
                         renewed = True
             finally:
                 try:
-                    page.close()
+                    await _await(page.close())
                 except Exception:
                     pass
             if renewed and save_cb:
                 try:
-                    save_cb(login_state(self._context))
+                    save_cb(await _async_login_state(self._context))
                 except Exception:
                     pass
             return renewed
 
         # 주기 유지 작업은 사용자 읽기/쓰기를 앞지르지 않는다. 명시적 로그인만 호출자가
         # write_upstream을 사용하고, 백그라운드 coordinator는 background_upstream을 쓴다.
-        return self._submit(do, upstream_priority(), wait=self.RENEW_TIMEOUT)
+        return self._submit(do, upstream_priority(), execution_timeout=self.RENEW_TIMEOUT)
 
     def close(self):
         """퇴역은 즉시 반환한다. 멎은 Playwright 호출 때문에 로그인/종료까지 멎으면 안 된다."""
@@ -893,6 +1021,19 @@ class SsoSessionProvider(AuthProvider):
             self._thread.join(timeout=0.2)
         except Exception:
             pass
+
+
+async def _async_service_probe(context, base, paths):
+    last = "응답 없음"
+    for path in paths:
+        try:
+            async with _async_response_body(context.request.get(base.rstrip("/") + path, timeout=5000)) as response:
+                if response.status == 200 and _extract_user(await _await(response.json())):
+                    return True, "인증됨"
+                last = "HTTP %s" % response.status
+        except Exception:
+            last = "인증 확인 실패"
+    return False, last
 
 
 def service_probe(context, base, paths):

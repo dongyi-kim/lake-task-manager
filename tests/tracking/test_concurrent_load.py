@@ -17,7 +17,7 @@ from app.infra.cache import Cache
 from app.infra.settings import get_settings
 from app.jira.jira_client import JiraClient
 from app.jira.jql_scheduling import BoundedQueryScheduler
-from app.local_mcp.capacity import ToolCapacityExceeded, ToolLane
+from app.local_mcp.capacity import ToolLane
 from app.tracking.manager import TrackingManager
 
 
@@ -122,6 +122,7 @@ def test_month_tracking_survives_concurrent_mcp_overload_and_busy_resume(tmp_pat
         lane = ToolLane(2)
         entered = [threading.Event(), threading.Event()]
         jobs = [asyncio.create_task(lane.run(lambda event=event: heavy_read(event))) for event in entered]
+        queued, completed = [], []
         run_id = None
         try:
             await until(provider.saturated.is_set)
@@ -134,9 +135,10 @@ def test_month_tracking_survives_concurrent_mcp_overload_and_busy_resume(tmp_pat
                 await until(provider.overlap.is_set)
             else:
                 assert manager.workers[run_id].is_alive() and not lane.quiescent
-            for _ in range(12):
-                with pytest.raises(ToolCapacityExceeded):
-                    await lane.run(heavy_read)
+            queued = [asyncio.create_task(lane.run(lambda index=index: completed.append(index)))
+                      for index in range(12)]
+            await until(lambda: lane._queue.waiting == 12)
+            assert all(not job.done() for job in queued) and completed == []
             async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app),
                                           base_url="http://local") as http:
                 # Sync health uses the ordinary AnyIO worker pool while MCP owns its lane.
@@ -149,6 +151,8 @@ def test_month_tracking_survives_concurrent_mcp_overload_and_busy_resume(tmp_pat
             provider.release.set()
             results = await asyncio.gather(*jobs)
             assert all(sum(map(len, pages)) == 400 for pages in results)
+            await asyncio.gather(*queued)
+            assert sorted(completed) == list(range(12))
             assert lane.quiescent
             assert await lane.run(lambda: client._query_page(provider.mcp_jql, "summary"))
             await until(lambda: run_id not in manager.workers, timeout=20)
@@ -172,7 +176,7 @@ def test_month_tracking_survives_concurrent_mcp_overload_and_busy_resume(tmp_pat
             assert 3 <= provider.maximum <= 4 if supports_parallel else provider.maximum == 1
         finally:
             provider.release.set()
-            await asyncio.gather(*jobs, return_exceptions=True)
+            await asyncio.gather(*jobs, *queued, return_exceptions=True)
             if run_id:
                 with manager.lock:
                     signal = manager.controls.get(run_id)
