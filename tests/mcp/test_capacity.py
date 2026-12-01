@@ -54,9 +54,12 @@ def test_sdk_burst_queues_beyond_transport_capacity_and_keeps_ui_auth_writes_ava
                             for index in range(40):
                                 group.start_soon(call, index)
                             with anyio.fail_after(10):
-                                while env.runtime._work_lane._queue.waiting != 32:
+                                while (len(entered) != 8 or env.runtime.transport_host._queue.active != 0
+                                       or (env.runtime._work_lane._queue.waiting
+                                           + env.runtime.transport_host._payloads.waiting) != 32):
                                     await anyio.sleep(.005)
                             assert len(entered) == 8 and results == []
+                            assert env.runtime.transport_host._payloads.active == 16
                             assert env.runtime.transport_host._queue.active == 0
                             with anyio.fail_after(2):
                                 assert (await http.get("/capacity-health")).json() == {"status": "ok"}

@@ -1,6 +1,7 @@
 """Real form encoding and provider boundaries; no Jira/SSO/network calls."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
@@ -28,7 +29,7 @@ class Reply:
         self.content, self.data, self.disposed = body, data, False
 
     def body(self):
-        return self.content
+        return json.dumps(self.data).encode() if self.data is not None else self.content
 
     def json(self):
         if self.data is None:

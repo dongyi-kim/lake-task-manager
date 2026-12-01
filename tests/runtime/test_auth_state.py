@@ -436,7 +436,7 @@ def test_provider_storage_snapshot_is_marshaled_to_owner_thread():
 
     source = inspect.getsource(SsoSessionProvider.storage_state_snapshot)
     assert "login_state(self._context)" in source
-    assert "self._submit(capture, PRIO_BACKGROUND)" in source
+    assert 'self._submit(capture, PRIO_BACKGROUND, lane="maintenance")' in source
 
 
 def test_proactive_probe_silently_renews_an_expired_jira_session(monkeypatch):

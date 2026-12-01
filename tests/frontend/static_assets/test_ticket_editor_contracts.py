@@ -185,8 +185,9 @@ def test_editor_and_rendered_mentions_share_stable_avatar_badge_ui():
     assert ".mention-badge, .tkt-desc .mention, .tkt-desc a.user-hover, .agent-md .md-person" in css
     assert "gap: 4px; vertical-align: middle;" in css
     assert "gap: 4px; vertical-align: -2px;" not in css
-    assert "this.v.descriptionEditHtml = v.descriptionEditHtml;" in dialog
-    assert 'v.descriptionEditHtml !== undefined ? v.descriptionEditHtml : v.descriptionHtml' in dialog
+    preparation = dialog.split("async startDescEdit()", 1)[1].split("/** 편집 중", 1)[0]
+    assert "this.v = v;" in preparation and "this.descBase = v.descriptionHtml;" in preparation
+    assert 'v.descriptionEditHtml !== undefined ? v.descriptionEditHtml : this.descBase' in preparation
     assert ".mention-av > img.mention-av-img.on { opacity: 1; }" in css
 
 
