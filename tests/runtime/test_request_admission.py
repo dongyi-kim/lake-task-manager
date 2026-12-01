@@ -39,9 +39,10 @@ def test_business_flood_is_queued_and_lightweight_controls_remain_available():
                     # Writes have their own execution capacity, even when reads stall.
                     assert (await client.post('/api/write', json={'i': 1})).status_code == 200
                     assert (await client.get("/api/health/live")).status_code == 200
+                    assert (await client.get("/api/health")).status_code == 200
                     assert (await client.post("/api/app/open")).status_code == 200
                     assert (await client.post("/api/app/quit")).status_code == 200
-                assert calls == ["/api/work", '/api/write', "/api/health/live", "/api/app/open", "/api/app/quit"]
+                assert calls == ["/api/work", '/api/write', "/api/health/live", "/api/health", "/api/app/open", "/api/app/quit"]
                 assert activity == {"http": 1}
             finally:
                 release.set()

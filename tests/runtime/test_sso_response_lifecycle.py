@@ -1,6 +1,7 @@
 """Long-lived SSO contexts must release Playwright's retained response bodies."""
 
 import sys
+import json
 import threading
 from types import ModuleType, SimpleNamespace
 
@@ -31,7 +32,7 @@ class Response:
 
     def body(self):
         assert not self.disposals
-        return b"attachment"
+        return b"not JSON" if self.malformed else json.dumps(self.value).encode()
 
     def dispose(self):
         self.disposals.append(threading.get_ident())
@@ -87,8 +88,8 @@ def test_repeated_reads_do_not_accumulate_retained_bodies(provider):
 
 
 @pytest.mark.parametrize("method,expected", [
-    ("get_text", "response body"),
-    ("get_bytes", (b"attachment", "application/json")),
+    ("get_text", '{"name": "alice"}'),
+    ("get_bytes", (b'{"name": "alice"}', "application/json")),
     ("post_json", {"name": "alice"}),
     ("put_json", {"name": "alice"}),
     ("delete", 200),
@@ -120,7 +121,7 @@ def test_permission_failure_releases_failed_response_and_identity_probe(provider
 def test_json_parse_failure_still_releases_response(provider):
     session, request = provider
     request.responses = [Response(malformed=True)]
-    with pytest.raises(ValueError, match="not JSON"):
+    with pytest.raises(json.JSONDecodeError):
         session.get_json("/rest/api/2/search")
     assert_released_on_owner(request)
 

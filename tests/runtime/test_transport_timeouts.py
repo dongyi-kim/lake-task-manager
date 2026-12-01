@@ -12,7 +12,7 @@ from app.auth.sso_session import SsoSessionProvider
 @pytest.mark.parametrize("method", ["get", "post", "put", "delete", "bytes"])
 def test_sso_regular_rest_passes_explicit_two_minute_native_timeout(method):
     calls = []
-    response = SimpleNamespace(status=200, headers={}, json=lambda: {}, body=lambda: b"data", dispose=lambda: None)
+    response = SimpleNamespace(status=200, headers={}, body=lambda: b"{}", dispose=lambda: None)
     def request(url, **kwargs):
         calls.append((url, kwargs))
         return response
@@ -33,8 +33,8 @@ def test_sso_regular_rest_passes_explicit_two_minute_native_timeout(method):
 
 def test_sso_denied_read_identity_probe_stays_inside_running_budget():
     calls = []
-    responses = [SimpleNamespace(status=403, headers={}, text=lambda: "Forbidden", dispose=lambda: None),
-                 SimpleNamespace(status=200, json=lambda: {"name": "fixture-user"}, dispose=lambda: None)]
+    responses = [SimpleNamespace(status=403, headers={}, body=lambda: b"Forbidden", dispose=lambda: None),
+                 SimpleNamespace(status=200, headers={}, body=lambda: b'{"name":"fixture-user"}', dispose=lambda: None)]
     def get(url, **kwargs):
         calls.append(kwargs["timeout"])
         return responses.pop(0)
@@ -55,7 +55,7 @@ def test_silent_renewal_retains_its_own_short_budget():
         return False
     provider._submit = submit
     assert provider.renew_silent([]) is False
-    assert observed == [(None, {'execution_timeout': 30})]
+    assert observed == [(None, {'execution_timeout': 30, 'lane': 'maintenance'})]
 
 
 @pytest.mark.parametrize("method", ["get_json", "get_bytes", "post_json", "put_json", "delete", "post_multipart"])

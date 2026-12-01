@@ -38,10 +38,17 @@ def test_temporary_core_stall_recovers_same_worker_after_old_three_miss_limit():
     assert [fields["delaySeconds"] for event, fields in events if event == "worker_responsive"] == [40]
 
 
+def test_persistent_core_stall_keeps_live_worker_by_default_until_normal_quit():
+    result, elapsed, workers, events = simulate(lambda now: now == 0, stop_at=600)
+    assert result == 0 and elapsed == 600
+    assert len(workers) == 1 and workers[0].closed == [True]
+    assert "worker_recovery" not in [event for event, _ in events]
+
+
 @pytest.mark.parametrize("busy,expected", [(False, 125), (True, 1875)])
 def test_persistent_core_stall_waits_elapsed_grace_and_preserves_last_known_live_work(busy, expected):
     result, elapsed, workers, events = simulate(
-        lambda now: supervisor.WorkerHealth(now == 0, active_work=busy))
+        lambda now: supervisor.WorkerHealth(now == 0, active_work=busy), restart_unresponsive=True)
     assert result == 0 and elapsed == expected
     assert [worker.closed for worker in workers] == [[False], [True]]
     waiting = [fields for event, fields in events if event == "worker_waiting"]
@@ -55,7 +62,7 @@ def test_progress_resets_stall_grace_and_active_work_allowance():
         if now == 60:
             return supervisor.WorkerHealth(True, active_work=False)
         return False
-    result, elapsed, workers, _ = simulate(probe)
+    result, elapsed, workers, _ = simulate(probe, restart_unresponsive=True)
     assert result == 0 and elapsed == 185
     assert len(workers) == 2
 

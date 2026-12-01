@@ -57,6 +57,9 @@ def update_tray_probe(probe, healthy):
 
 def probe_tray_pump(icon):
     """Call only from a probe worker. None means native probing is unsupported."""
+    remote_probe = getattr(icon, "probe_message_loop", None)
+    if remote_probe is not None:
+        return remote_probe()  # Cached child observation; no IPC or backend wait.
     if not sys.platform.startswith("win") or not getattr(icon, "_hwnd", None):
         return None
     try:

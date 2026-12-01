@@ -164,7 +164,7 @@ class ResourcePressure:
             finally:
                 self._lock.release()
         if self._state["busy"]:
-            raise ResourceBusy("메모리 여유가 부족해 새 작업을 잠시 받지 않습니다. 잠시 후 다시 시도해 주세요.")
+            raise ResourceBusy("메모리 여유가 부족해 작업을 대기 중입니다. 여유가 생기면 계속 처리합니다.")
 
 
 resource_pressure = ResourcePressure()

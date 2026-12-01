@@ -51,18 +51,17 @@ class TicketCommands:
         def strict_action():
             # Display stale data is useful for reading, never for authorizing writes.
             # Keep fresh cache hits; require upstream confirmation once they expire.
-            with read_scope(strict=True) if read_scope else nullcontext():
+            # Legacy UI writes without a mutation ID need the same reserved
+            # preflight capacity as receipt-backed MCP/HTTP writes.
+            with write_upstream(), read_scope(strict=True) if read_scope else nullcontext():
                 return action()
         if not mutation_id:
             return strict_action()
         client = self.client
         actor, _receipt = client._mutation_actor_for("command-" + kind, mutation_id)
-        def write():
-            with write_upstream():
-                return strict_action()
         return client._mutation_receipts.execute(
             kind="command-" + kind, mutation_id=mutation_id,
-            payload={**payload, "actor": actor}, write=write,
+            payload={**payload, "actor": actor}, write=strict_action,
             reconcile=lambda receipt: Reconciliation(UNKNOWN), after_success=lambda result: None,
             context={"actor": actor} if actor else None,
             before_retry=(lambda: client.assert_mutation_actor_identity(actor)) if actor else None,

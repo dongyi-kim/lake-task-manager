@@ -74,7 +74,8 @@ class RequestAdmissionMiddleware:
         if (method, path.rstrip("/")) in _LIGHTWEIGHT:
             return await self.app(scope, receive, send)
         control = (method == "POST" and bool(_CANCEL.fullmatch(path))) or (
-            method == "GET" and (bool(_DIAGNOSTICS.fullmatch(path)) or bool(_TRACKING_STATUS.fullmatch(path))
+            method == "GET" and (path.rstrip('/') == '/api/health'
+                or bool(_DIAGNOSTICS.fullmatch(path)) or bool(_TRACKING_STATUS.fullmatch(path))
                 or (path.rstrip('/') == '/api/tracking/runs' and
                     parse_qs(scope.get('query_string', b'').decode('ascii', errors='ignore')).get('view') == ['status'])))
         upload = method == "POST" and bool(_UPLOAD.fullmatch(path))

@@ -130,3 +130,4 @@ python -m pytest src/tests -q                      # 21 passed
 - **2026-11-03** — Local MCP: 실행 중인 LTM의 인증·Jira 캐시와 UI command를 공유하는 HTTP/stdio 27개 조회·쓰기 도구, loopback/token 경계, 설정 연결 복사·재발급·비활성화, mutation receipt와 캐시 출처 표시. mock에서 실제 SDK HTTP/stdio 및 Chromium 설정 UI 검증.
 - **2026-11-03** — MCP 업무 범위를 38개로 확장: Confluence 문서 검색·전체본문, 첨부파일 읽기, 명시적 티켓본문 수정, 관계·필드이력·WBS/VIT/워크로드·활동. UI/Agent/외부 MCP의 Confluence 인증·검색/문서 캐시를 공유하고 실패·권한·generation 경합 검증.
 - **2026-11-03** — MCP 49개 업무 도구: 기존 UI 경로를 공유하는 대량 Task/SubTask 생성·부분 실패 재시도, 라벨/컴포넌트 편집, PMO_VIT 등록·해제, 관리자 WBS 계획·모듈 인력 관리. 같은 WBS·인력 설정을 UI에서도 관리하고 열린 대시보드에 변경 반영.
+# 2026-12-02: 시스템 트레이의 Windows 메시지 루프를 별도 프로세스로 분리. 반복 인증 복구·이전 응답 쿠키 격리·MCP 입력 총량과 응답 디코딩 한도·메모리 오류 후 저장 결과 확인을 보강. 로컬 Jira/IdP·실제 UI/MCP/트레이와 안전한 메모리 부족 주입으로 검증.

@@ -28,6 +28,234 @@ def provider(monkeypatch):
     provider._thread.join(timeout=2)
 
 
+def test_auth_identity_probe_has_capacity_when_all_history_reads_are_held(provider, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    count = [0]
+
+    async def history():
+        count[0] += 1
+        if count[0] == 3:
+            entered.set()
+        while not release.is_set():
+            await asyncio.sleep(.005)
+
+    async def fetch(*args, **kwargs):
+        return {"name": "fixture-user"}
+
+    monkeypatch.setattr(provider, "_fetch", fetch)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        held = [pool.submit(provider._submit, history, lane="read") for _ in range(3)]
+        try:
+            assert entered.wait(2)
+            probe = pool.submit(provider.get_json, "/rest/api/2/myself")
+            assert probe.result(timeout=.5) == {"name": "fixture-user"}
+            assert not any(item.done() for item in held)
+        finally:
+            release.set()
+
+
+def test_slow_identity_probe_does_not_block_a_separate_save(provider, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    async def fetch(*args, **kwargs):
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(.005)
+        return {"name": "fixture-user"}
+
+    monkeypatch.setattr(provider, "_fetch", fetch)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        probe = pool.submit(provider.get_json, "/rest/api/2/myself")
+        try:
+            assert entered.wait(2)
+            saved = pool.submit(provider._submit, lambda: "saved once", PRIO_WRITE, lane="write", may_commit=True)
+            assert saved.result(timeout=.5) == "saved once"
+            assert not probe.done()
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("operation", ["snapshot", "renew"])
+def test_auth_maintenance_does_not_wait_for_history(provider, monkeypatch, operation):
+    entered, release = threading.Event(), threading.Event()
+    provider._context.storage_state = lambda: {"cookies": [], "origins": []}
+    provider._context.new_page = lambda: SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr("app.auth.sso_session.observe_login_page", lambda page: None)
+
+    async def probe(*args):
+        return True, "authenticated"
+
+    monkeypatch.setattr("app.auth.sso_session._async_service_probe", probe)
+
+    async def history():
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(.005)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        held = pool.submit(provider._submit, history, lane="read")
+        try:
+            assert entered.wait(2)
+            call = (provider.storage_state_snapshot if operation == "snapshot" else
+                    lambda: provider.renew_silent([("http://127.0.0.1", ["/rest/api/2/myself"])]))
+            result = pool.submit(call).result(timeout=.5)
+            assert result is True if operation == "renew" else result["cookies"] == []
+            assert not held.done()
+        finally:
+            release.set()
+
+
+def test_waiting_auth_maintenance_preserves_running_write_and_allows_edit_reads(provider):
+    entered, release = threading.Event(), threading.Event()
+    order = []
+    provider._context.storage_state = lambda: (order.append("snapshot") or {"cookies": []})
+
+    async def save():
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(.005)
+        order.append("saved")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        write = pool.submit(provider._submit, save, lane="write", may_commit=True)
+        assert entered.wait(2)
+        snapshot = pool.submit(provider.storage_state_snapshot)
+        try:
+            with provider._jobs.not_empty:
+                assert provider._jobs.not_empty.wait_for(lambda: provider._jobs._qsize() > 0, timeout=1)
+            edit = pool.submit(provider._submit, lambda: "latest item", PRIO_WRITE, lane="interactive")
+            assert edit.result(timeout=.5) == "latest item"
+            assert not snapshot.done() and not write.done() and order == []
+        finally:
+            release.set()
+        write.result(timeout=1)
+        assert snapshot.result(timeout=1)["cookies"] == []
+        assert order == ["saved", "snapshot"]
+
+
+def test_live_repeated_auth_recovery_and_editing_complete_before_held_history(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import os
+    from app.auth.sso_store import SsoStore
+    from app.infra.cache import Cache
+    from app.infra.settings import get_settings
+    from app.jira.jira_client import JiraClient
+
+    api = pytest.importorskip("playwright.async_api")
+    executable = os.environ.get("LTM_BROWSER_EXECUTABLE")
+    if executable:
+        monkeypatch.setattr("app.auth.sso_session._launch", lambda p, headless:
+            p.chromium.launch(executable_path=executable, headless=headless))
+    entered, release = threading.Event(), threading.Event()
+    state = {"epoch": 0, "histories": 0, "renewals": 0}
+    seen = []
+    commits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self, status, value=None, **headers):
+            body = json.dumps(value or {}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for key, value in headers.items():
+                self.send_header(key.replace("_", "-"), value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            seen.append(self.path)
+            if self.path.startswith("/history/"):
+                state["histories"] += 1
+                if state["histories"] == 3:
+                    entered.set()
+                release.wait(45)
+                return self.reply(200, {"history": []}, Set_Cookie="JIRA=epoch0; Path=/; HttpOnly")
+            if self.path == "/callback":
+                state["renewals"] += 1
+                return self.reply(302, Location="/", Set_Cookie=f"JIRA=epoch{state['epoch']}; Path=/; HttpOnly")
+            authenticated = f"JIRA=epoch{state['epoch']}" in self.headers.get("Cookie", "")
+            if self.path == "/":
+                return self.reply(200) if authenticated else self.reply(302, Location="/callback")
+            if not authenticated:
+                return self.reply(401)
+            return self.reply(200, {"name": "fixture-user", "summary": f"epoch{state['epoch']}"})
+
+        def do_PUT(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if f"JIRA=epoch{state['epoch']}" not in self.headers.get("Cookie", ""):
+                return self.reply(401)
+            commits.append(json.loads(body))
+            self.reply(200, {"ok": True})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    store = SsoStore(str(tmp_path / "session.json"), {"jira": base})
+    store.save("jira", {"cookies": [{"name": "JIRA", "value": "epoch0", "domain": "127.0.0.1",
+        "path": "/", "expires": -1, "httpOnly": True, "secure": False, "sameSite": "Lax"}], "origins": []})
+    session = cache = None
+    try:
+        try:
+            session = SsoSessionProvider(base, store)
+        except api.Error as exc:
+            if not executable and "Executable doesn't exist" in str(exc):
+                pytest.skip("Optional Chromium binary is not installed")
+            raise
+        settings = SimpleNamespace(**vars(get_settings()))
+        settings.jira_env, settings.jira_base = "prod", base
+        settings.confluence_base = settings.bitbucket_base = ""
+        settings.jira_state_path = str(tmp_path / "session.json")
+        settings.auth_targets = [("Jira", base, ["/rest/api/2/myself"])]
+        cache = Cache(":memory:")
+        client = JiraClient(settings, cache)
+        client._provider, client._provider_built = session, True
+        original_context = session._context
+        original_closed = threading.Event()
+        original_context.on("close", lambda *args: original_closed.set())
+
+        def latest():
+            with write_upstream():
+                return session.get_json("/fresh-item")
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            held = [pool.submit(session.get_json, f"/history/{i}") for i in range(3)]
+            try:
+                assert entered.wait(3)
+                for epoch in (1, 2):
+                    state["epoch"] = epoch
+                    try:
+                        recovered = pool.submit(client.proactive_auth_probe, force=True, wait=True).result(timeout=12)
+                    except TimeoutError:
+                        print({"nativeRequests": seen, "fixtureState": state,
+                               "maintenance": client._auth_maintenance,
+                               "queuedLanes": [getattr(row[2][0], "_sso_lane", None) for row in session._jobs.queue if row[2]]})
+                        raise
+                    assert recovered["ok"] and not recovered["needLogin"], (epoch, recovered, seen)
+                    assert pool.submit(latest).result(timeout=1)["summary"] == f"epoch{epoch}"
+                    assert pool.submit(session.put_json, "/save", {"epoch": epoch}).result(timeout=1) == {"ok": True}
+                    assert not any(row.done() for row in held)
+                    assert not original_closed.is_set()
+            finally:
+                release.set()
+            assert all(row.result(timeout=2) == {"history": []} for row in held)
+        assert session.get_json("/rest/api/2/myself")["name"] == "fixture-user"
+        assert original_closed.is_set() and session._context is not original_context
+        assert len(session._browser.contexts) == 1
+        assert commits == [{"epoch": 1}, {"epoch": 2}]
+        assert state["renewals"] == 2 and not session.broken
+    finally:
+        release.set()
+        if session is not None:
+            session.close(); session._thread.join(timeout=3)
+        if cache is not None:
+            cache.close()
+        server.shutdown(); server.server_close()
+
+
 def test_slow_reads_leave_write_capacity_and_bound_actual_read_execution(provider):
     entered, release = threading.Event(), threading.Event()
     lock = threading.Lock()
