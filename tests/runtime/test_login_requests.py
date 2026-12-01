@@ -221,7 +221,8 @@ def test_login_wait_probes_configured_service_before_saving(monkeypatch, service
     def get(url, **_kwargs):
         calls.append(url)
         matched = url == "https://service.example" + endpoint
-        return SimpleNamespace(status=200 if matched else 404, json=lambda: user if matched else {})
+        return SimpleNamespace(status=200 if matched else 404, headers={},
+            body=lambda: json.dumps(user if matched else {}).encode(), dispose=lambda: None)
     page = SimpleNamespace(goto=lambda *_args, **_kwargs: None)
     context = SimpleNamespace(request=SimpleNamespace(get=get), new_page=lambda: page)
     browser = SimpleNamespace(new_context=lambda: context, close=lambda: closed.append(True))

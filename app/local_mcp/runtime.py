@@ -223,8 +223,8 @@ class LocalMcpRuntime:
 
     def _error(self, exc):
         if isinstance(exc, UpstreamResponseTooLarge):
-            from app.auth.response_body import error_payload
-            return error_payload(exc)
+            from app.auth.response_body import error_payload as source_error_payload
+            return source_error_payload(exc)
         if isinstance(exc, RequestCancelled):
             return {"code": "request_cancelled", "status": 499, "message": "요청이 취소되었습니다.",
                     "retryable": False, "needLogin": False}
