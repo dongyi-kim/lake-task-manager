@@ -1529,7 +1529,8 @@ def _run_tray(s):
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("종료", on_quit),
     )
-    icon = pystray.Icon("lake-task-manager", img, "Lake Task Manager", menu)
+    from app.launcher.tray_process import ProcessTrayIcon
+    icon = ProcessTrayIcon("lake-task-manager", img, "Lake Task Manager", menu)
     def refresh_autostart():
         autostart_state["enabled"] = _autostart_enabled()
         icon.update_menu()
