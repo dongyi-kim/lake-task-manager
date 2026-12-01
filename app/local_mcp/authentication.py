@@ -9,7 +9,7 @@ from app.auth.base import SessionExpired, UpstreamError, UpstreamUnavailable
 from app.services.ticket_commands import CommandError
 
 
-AUTH_TOOLS = frozenset({"get_auth_status", "authenticate"})
+from app.local_mcp.control_policy import AUTH_TOOLS
 CONFIG_WRITES = frozenset({"create_wbs_task", "update_wbs_task", "delete_wbs_task",
                           "set_module_people", "rename_people_module", "delete_people_module"})
 

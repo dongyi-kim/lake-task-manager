@@ -3,7 +3,7 @@ from typing import Annotated
 from pydantic import Field
 
 
-HEALTH_TOOLS = {"get_mcp_health", "request_mcp_restart"}
+from app.local_mcp.control_policy import HEALTH_TOOLS
 
 
 def register_runtime_tools(register, runtime):
