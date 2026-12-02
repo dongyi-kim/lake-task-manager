@@ -340,13 +340,15 @@ export default {
     },
     schedulePoll() {
       clearTimeout(this._pollTimer);
-      if (!this.active || !running(this.collectionRun) || this.pollError || this._pollController) return;
-      this._pollTimer = setTimeout(() => this.pollStatus(),1500);
+      const pendingResult = this.collectionRun?.status === 'complete' && this._finalLoadedId !== this.collectionRun.id;
+      if (!this.active || !(running(this.collectionRun) || pendingResult) || this._pollController) return;
+      this._pollTimer = setTimeout(() => this.pollStatus(), Math.min(15000,1500 * 2 ** Math.min(this._pollFailures || 0,4)));
     },
     async pollStatus() {
       if (!this.active || !this.collectionRun?.id || this._pollController) return;
       clearTimeout(this._pollTimer);
       const id = this.collectionRun.id, epoch = this._epoch, controller = new AbortController();
+      const failures = this._pollFailures || 0;
       this._pollController = controller;
       try {
         const state = await api.raw(basePath+'/'+encodeURIComponent(id)+'/status',{signal:controller.signal});
@@ -355,9 +357,14 @@ export default {
         // Full evidence is read once after completion. Pauses and partial results
         // stay lightweight until the user explicitly opens the saved evidence.
         if (state.status === 'complete' && this._finalLoadedId !== id) await this.loadResult(id,epoch);
+        const pendingResult = state.status === 'complete' && this._finalLoadedId !== id;
+        this._pollFailures = pendingResult ? failures + 1 : 0;
+        if (pendingResult) this.pollError = '저장된 결과 전달을 자동으로 다시 시도합니다.';
       } catch (error) {
-        if (!controller.signal.aborted && epoch === this._epoch && this.collectionRun?.id === id)
+        if (!controller.signal.aborted && epoch === this._epoch && this.collectionRun?.id === id) {
+          this._pollFailures = (this._pollFailures || 0) + 1;
           this.pollError = error.message || '수집 상태를 확인하지 못했습니다.';
+        }
       } finally {
         if (this._pollController === controller) this._pollController = null;
         if (epoch === this._epoch) this.schedulePoll();
@@ -384,6 +391,7 @@ export default {
         const run = await this._resultFlight;
         if (controller.signal.aborted || epoch !== this._epoch || this.collectionRun?.id !== id) return;
         this.adoptRun(run,restore,false);
+        this.error = '';
         if (run.status === 'complete') this._finalLoadedId = id;
       } catch (error) {
         if (!controller.signal.aborted && epoch === this._epoch) this.error = error.message || '저장된 결과를 열지 못했습니다.';
@@ -410,7 +418,8 @@ export default {
       finally { if (epoch === this._epoch) this.pending = false; }
     },
     async collect() {
-      if (this.validation || this.busy || !this.optionsLoaded) return;
+      if (this.validation || this.pending || !this.optionsLoaded) return;
+      this._pollFailures = 0;
       const epoch = ++this._epoch; this.stopPoll(); this._resultController?.abort(); this.pending = true; this.error = ''; this.picker = ''; this.aiPending = false;
       try {
         const state = await api.raw(basePath+'?view=status',{method:'POST',mutation:true,headers:{'Content-Type':'application/json'},body:JSON.stringify({startDate:this.startDate,endDate:this.endDate,people:this.people,modules:this.modules})});

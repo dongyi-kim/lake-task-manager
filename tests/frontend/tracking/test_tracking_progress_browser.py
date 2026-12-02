@@ -58,6 +58,10 @@ def test_progress_uses_real_stage_counts_and_preserves_recovery_actions():
             expect(progress).to_have_attribute("value", "3")
             expect(progress).to_have_attribute("max", "10")
             expect(page.locator(".rf-collection-stage")).to_have_text("활동 이력 분석3 / 10개")
+            page.evaluate("vm.startDate='2026-01-01';vm.endDate='2026-11-29';vm.adoptStatus({...vm.collectionState,retry:{attempt:4,reason:'SessionExpired',needLogin:true,nextAttemptAt:'2026-12-02T00:00:00Z'}})")
+            expect(page.locator('.rf-collection-stage')).to_contain_text('자동 재시도 대기')
+            expect(page.get_by_role('button', name='새 조회 추가', exact=True)).to_be_enabled()
+            expect(page.get_by_text('인증 복구를 기다리고 있습니다.', exact=False)).to_be_visible()
             assert "%" not in page.locator(".rf-collection").inner_text()
             assert page.locator(".rf-collection").evaluate("element=>element.scrollWidth<=element.clientWidth")
             evidence = os.environ.get("LTM_QA_DIR")
@@ -73,8 +77,8 @@ def test_progress_uses_real_stage_counts_and_preserves_recovery_actions():
             expect(page.get_by_role("button", name="저장 결과 열기", exact=True)).to_be_visible()
             expect(page.get_by_text("메모리 여유를 확보한 뒤 이어서 수집해 주세요.", exact=True)).to_be_visible()
             page.evaluate("vm.pollError='서버 응답을 확인하지 못했습니다.'")
-            expect(page.get_by_role("button", name="상태 다시 확인", exact=True)).to_be_visible()
-            expect(page.get_by_text("상태 연결이 끊겨도 서버 수집은 계속될 수 있습니다.", exact=False)).to_be_visible()
+            expect(page.get_by_role("button", name="지금 확인", exact=True)).to_be_visible()
+            expect(page.get_by_text("상태 연결을 자동으로 다시 확인합니다.", exact=False)).to_be_visible()
             assert errors == []
         finally:
             browser.close()

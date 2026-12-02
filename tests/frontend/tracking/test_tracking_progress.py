@@ -76,3 +76,57 @@ def test_status_polls_keep_report_identity_reject_stale_reads_and_load_complete_
       const {compile}=await import(STATIC+'/vendor/vue.esm-browser.prod.js');
       assert.equal(typeof compile(view.template,{decodeEntities:raw=>raw,onError(error){throw error}}),'function');
     ''')
+
+
+def test_status_polling_recovers_after_errors_without_manual_refresh():
+    run_node(r'''
+      import assert from 'node:assert/strict';
+      globalThis.window={addEventListener(){},removeEventListener(){},dispatchEvent(){}};
+      const {default:view}=await import(STATIC+'/components/tracking-view.js');
+      const {api}=await import(STATIC+'/lib/api.js');
+      const {trackingProgress,trackingRunMetadata}=await import(STATIC+'/components/trackingProgressModel.js');
+      const vm=view.data();
+      for(const [key,fn]of Object.entries(view.methods))vm[key]=fn.bind(vm);
+      for(const [key,fn]of Object.entries(view.computed))Object.defineProperty(vm,key,{get:()=>fn.call(vm)});
+      vm._epoch=0;vm.active=true;vm.collectionState={id:'r',status:'running'};
+      let scheduled=null, failures=2;
+      globalThis.setTimeout=(fn,delay)=>{scheduled={fn,delay};return 1};
+      globalThis.clearTimeout=()=>{scheduled=null};
+      api.raw=async()=>{if(failures-->0)throw new Error('offline');return {id:'r',status:'running',progress:{stage:'analysis',processed:2,total:3}}};
+      await vm.pollStatus();assert.ok(scheduled,'a failed poll must automatically schedule another');
+      assert.ok(vm.pollError);const firstDelay=scheduled.delay;
+      await scheduled.fn();assert.ok(scheduled.delay>=firstDelay);
+      await scheduled.fn();assert.equal(vm.collectionState.progress.processed,2);assert.equal(vm.pollError,'');
+      const run={id:'r',status:'running',retry:{attempt:4,reason:'SessionExpired',needLogin:true,nextAttemptAt:'2026-12-02T00:00:00Z'}};
+      assert.equal(trackingRunMetadata(run).retry.attempt,4);
+      const progress=trackingProgress(run);assert.equal(progress.active,true);
+      assert.match(progress.label,/재시도/);assert.match(progress.message,/4/);
+      vm.active=false;vm.stopPoll();
+    ''')
+
+
+def test_new_query_is_accepted_while_collecting_and_completed_result_read_retries():
+    run_node(r'''
+      import assert from 'node:assert/strict';
+      globalThis.window={addEventListener(){},removeEventListener(){},dispatchEvent(){}};
+      const {default:view}=await import(STATIC+'/components/tracking-view.js');
+      const {api}=await import(STATIC+'/lib/api.js');
+      const vm=view.data();
+      for(const [key,fn]of Object.entries(view.methods))vm[key]=fn.bind(vm);
+      for(const [key,fn]of Object.entries(view.computed))Object.defineProperty(vm,key,{get:()=>fn.call(vm)});
+      vm._epoch=0;vm.active=true;vm.optionsLoaded=true;vm.startDate='2026-11-01';vm.endDate='2026-11-30';vm.$nextTick=()=>{};
+      vm.collectionState={id:'old',status:'running'};
+      let scheduled=null,posts=0;
+      globalThis.setTimeout=(fn,delay)=>{scheduled={fn,delay};return 1};globalThis.clearTimeout=()=>{scheduled=null};
+      api.raw=async()=>{posts++;return {id:'new',status:'queued'}};
+      await vm.collect();assert.equal(posts,1);assert.equal(vm.collectionState.id,'new');
+      vm.collectionState={id:'new',status:'complete'};let failures=1,fullReads=0;
+      api.raw=async(path)=>{
+        if(path.endsWith('/status'))return {id:'new',status:'complete'};
+        fullReads++;if(failures-->0)throw new Error('temporary report failure');
+        return {id:'new',status:'complete',request:{},issues:[],events:[],tree:[],coverage:{complete:true}};
+      };
+      await vm.pollStatus();assert.ok(scheduled,'failed result delivery must retry automatically');
+      await scheduled.fn();assert.equal(fullReads,2);assert.equal(vm._finalLoadedId,'new');assert.equal(vm.error,'');
+      assert.equal(scheduled,null);vm.active=false;vm.stopPoll();
+    ''')
