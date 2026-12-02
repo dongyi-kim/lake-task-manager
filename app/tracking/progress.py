@@ -7,6 +7,10 @@ from app.tracking.analysis import KST
 def status_snapshot(snapshot):
     result = {key: snapshot.get(key) for key in (
         "id", "status", "request", "createdAt", "updatedAt", "asOf", "resultRevision")}
+    result['autoContinue'] = snapshot.get('autoContinue') is True
+    if snapshot.get('retry'):
+        result['retry'] = {key: snapshot['retry'][key] for key in
+                           ('attempt', 'reason', 'nextAttemptAt', 'needLogin') if key in snapshot['retry']}
     result["metrics"] = {key: value for key, value in (snapshot.get("metrics") or {}).items()
                          if isinstance(value, (int, float, bool, str)) or value is None}
     result["summary"] = {key: value for key, value in (snapshot.get("summary") or {}).items()

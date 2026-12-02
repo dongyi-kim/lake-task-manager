@@ -18,9 +18,12 @@ def encode(value):
 
 
 def overlay_status(snapshot, current):
-    for key in ("status", "errors", "progress", "updatedAt", "metrics"):
+    for key in ("status", "errors", "progress", "updatedAt", "metrics", "autoContinue"):
         if key in current:
             snapshot[key] = current[key]
+    snapshot.pop('retry', None)
+    if current.get('retry'):
+        snapshot['retry'] = current['retry']
     if current.get("status") in ("paused", "cancelled"):
         snapshot.setdefault("coverage", {})["complete"] = False
     return snapshot
@@ -48,7 +51,7 @@ class TrackingStore:
             for row in db.execute("SELECT id,strftime('%Y-%m-%dT%H:%M:%SZ',created,'unixepoch') FROM runs "
                                   "WHERE status_snapshot='{}' AND length(CAST(snapshot AS BLOB))>?",
                                   (limits.MAX_SNAPSHOT_BYTES,)):
-                compact = status_snapshot({"id": row[0], "status": "paused", "request": {},
+                compact = status_snapshot({"id": row[0], "status": "paused", "autoContinue": True, "request": {},
                     "createdAt": row[1], "updatedAt": row[1], "resultRevision": 0,
                     "coverage": {"complete": False}, "progress": collection_progress("discovery"),
                     "errors": [{"source": "capacity", "reason": "TrackingLimitReached",
@@ -57,7 +60,7 @@ class TrackingStore:
                 db.execute("UPDATE runs SET status_snapshot=? WHERE id=?", (encode(compact), row[0]))
             # Project only bounded metadata from normal legacy reports. Coverage
             # detail lists and rich evidence never enter the startup Python heap.
-            fields = ("id", "status", "request", "createdAt", "updatedAt", "asOf", "resultRevision", "metrics", "summary", "progress")
+            fields = ("id", "status", "request", "createdAt", "updatedAt", "asOf", "resultRevision", "metrics", "summary", "progress", "autoContinue")
             coverage = ("(SELECT json_group_object(key,json(CASE type WHEN 'true' THEN 'true' "
                         "WHEN 'false' THEN 'false' ELSE json_quote(value) END)) "
                         "FROM json_each(runs.snapshot,'$.coverage') "
@@ -68,15 +71,22 @@ class TrackingStore:
                 ",".join("'%s',json_extract(snapshot,'$.%s')" % (key, key) for key in fields), coverage, errors)
             for row in db.execute("SELECT id," + projection + " FROM runs WHERE status_snapshot='{}' "
                                   "AND length(CAST(snapshot AS BLOB))<=?", (limits.MAX_SNAPSHOT_BYTES,)):
-                compact = status_snapshot(json.loads(row[1]))
+                legacy = json.loads(row[1])
+                if legacy.get('autoContinue') is None:
+                    legacy['autoContinue'] = legacy.get('status') not in {'complete', 'cancelled'}
+                compact = status_snapshot(legacy)
                 compact["resultRevision"] = int(compact.get("resultRevision") or 0)
                 if not compact["progress"].get("stage"):
                     coverage = compact["coverage"]
                     stage = "complete" if compact["status"] == "complete" else "analysis" if coverage.get("issuesTotal") is not None else "discovery"
                     compact["progress"] = collection_progress(stage, coverage.get("issuesComplete") or 0, coverage.get("issuesTotal"))
                 db.execute("UPDATE runs SET status_snapshot=? WHERE id=?", (encode(compact), row[0]))
+            # Legacy pauses were automatic error exits, not explicit user cancellations.
+            db.execute("UPDATE runs SET status_snapshot=json_set(status_snapshot,'$.autoContinue',json('true')) "
+                       "WHERE json_extract(status_snapshot,'$.autoContinue') IS NULL "
+                       "AND json_extract(status_snapshot,'$.status') IN ('queued','running','paused','partial')")
             # The previous process cannot own a live worker after restart. Never pretend its
-            # unfinished groups completed; retain every checkpoint and make resume explicit.
+            # unfinished groups completed; retain checkpoints for the manager's recovery queue.
             for row in db.execute("SELECT id,status_snapshot FROM runs WHERE json_extract(status_snapshot,'$.status') IN ('queued','running')").fetchall():
                 snapshot = json.loads(row[1])
                 if snapshot.get("status") in ("queued", "running"):
@@ -105,6 +115,13 @@ class TrackingStore:
         if row is None:
             raise KeyError(run_id)
         return row[0], row[1], status_snapshot(json.loads(row[2]))
+
+    def pending(self, scope):
+        """Recover accepted jobs without decoding reports or checkpoints."""
+        with self.connect() as db:
+            return [row[0] for row in db.execute(
+                "SELECT id FROM runs WHERE scope=? AND json_extract(status_snapshot,'$.autoContinue')=1 "
+                "AND json_extract(status_snapshot,'$.status') NOT IN ('complete','cancelled') ORDER BY created", (scope,))]
 
     def save_status(self, run_id, snapshot):
         with self.lock, self.connect() as db:

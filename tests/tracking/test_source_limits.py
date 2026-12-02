@@ -50,7 +50,8 @@ def test_oversized_page_preserves_saved_offset_and_retries_without_truncation(tm
     rows = source.search("project=P", "updated", checkpoint, lambda: None, expand=False)
     assert [row["key"] for row in rows] == ["P-1", "P-2"]
     assert rows[1]["fields"]["summary"] == "full accepted text"
-    assert [params["startAt"] for _, params in provider.calls] == [0, 1, 1]
+    offsets = [params['startAt'] for _, params in provider.calls]
+    assert offsets.count(0) == 1 and set(offsets[1:]) == {1}
 
 
 def test_discovery_limit_rejects_total_before_first_checkpoint_page(tmp_path, monkeypatch):
@@ -60,6 +61,27 @@ def test_discovery_limit_rejects_total_before_first_checkpoint_page(tmp_path, mo
     with pytest.raises(limits.TrackingLimitReached):
         source.search("project=P", "updated", checkpoint, lambda: pytest.fail("rejected page was saved"), expand=False)
     assert not checkpoint.get("issues") and not checkpoint.get("complete")
+
+
+def test_changed_search_total_restarts_affected_query_without_losing_other_sources(tmp_path):
+    from app.tracking.source import IncompleteSource
+    class Changed(Provider):
+        changed = False
+        def get_json(self, path, params=None):
+            offset = params['startAt']
+            if offset:
+                self.changed = True
+            return {'startAt': offset, 'total': 3 if self.changed else 2,
+                    'issues': [{'key': 'P-' + str(offset + 1)}]}
+    source = reader(tmp_path, Changed({}))
+    source.store.put_source('unrelated', {'history': 'retained'}, 600)
+    checkpoint = {'expandSupported': False}
+    with pytest.raises(IncompleteSource):
+        source.search('project=P', 'updated', checkpoint, lambda: None, expand=False, allow_cache=False)
+    rows = source.search('project=P', 'updated', checkpoint, lambda: None, expand=False, allow_cache=False)
+    assert [row['key'] for row in rows] == ['P-1', 'P-2', 'P-3']
+    assert checkpoint['expandSupported'] is False
+    assert source.store.source('unrelated')['data']['history'] == 'retained'
 
 
 def test_warm_raw_source_limit_is_checked_before_hydration_admission(tmp_path, monkeypatch):

@@ -35,8 +35,12 @@ Source responses are capped at 16 MiB, serialized checkpoints at 128 MiB, full r
 at 16 MiB and discovered candidates at 20,000. Metadata search pages remain 100; rich search and comment
 pages use 25 to reduce transient allocation. This can require more Jira requests for rich sources.
 Warm-cache reads obey the same limits. Sources are rejected intact, never truncated into successful
-evidence. A limit/pressure pause retains the last durable checkpoint and releases collection admission.
-Temporary local pressure can resume after recovery; intrinsically oversized queries need narrower scope.
+evidence. A limit/pressure wait retains the last durable checkpoint and releases collection admission.
+Accepted background jobs retain their request and automatically retry the last durable position after
+pressure, transport, authentication or setup failures. Retries have no attempt limit and back off up to
+30 seconds; waiting holds only metadata and yields the collector to other queued jobs. Oversized
+paginated responses reduce their page size at the same offset. Intrinsically oversized records remain
+pending with an explicit reason; allocation limits and evidence completeness are never bypassed.
 The native provider still materializes one Jira response before the source byte check.
 
 Cancellation signals the worker before waiting on checkpoint writes. Status/cancel have reserved
@@ -50,4 +54,8 @@ New collection requests are persisted as queued runs and share one collector thr
 hold metadata rather than raw checkpoint graphs, can be cancelled before collection starts, and do
 not inherit the creator HTTP connection's lifetime. Expensive report reads wait for their slot rather
 than refusing overlapping readers. Local pressure before collection waits for recovery; pressure
-during a large collection still preserves the last durable checkpoint.
+during a large collection still preserves the last durable checkpoint. Accepted runs also restart
+automatically after an app restart, with owner/scope reauthorization before collection. Status polling
+and completed-result delivery recover automatically after connection failures. The UI allows further
+collection requests while another run is active. Explicit synchronous `background=False` diagnostic
+calls keep their existing single-attempt contract; HTTP requests always use background collection.

@@ -92,7 +92,7 @@ def test_worker_setup_failure_pauses_durable_run_and_releases_synchronous_capaci
     assert engine.resume(run["id"], background=False)["status"] == "complete"
 
 
-def test_thread_start_failure_releases_capacity_and_saved_run_remains_resumable(tmp_path, monkeypatch):
+def test_thread_start_failure_keeps_request_queued_and_status_restarts_dispatch(tmp_path, monkeypatch):
     engine = manager(tmp_path, Provider())
 
     def fail_start(_worker):
@@ -100,12 +100,14 @@ def test_thread_start_failure_releases_capacity_and_saved_run_remains_resumable(
 
     with monkeypatch.context() as patch:
         patch.setattr(threading.Thread, "start", fail_start)
-        with pytest.raises(RuntimeError, match="thread unavailable"):
-            engine.create(REQUEST)
-    assert engine.workers == engine.controls == {}
-    run = engine.list()[0]
-    assert run["status"] in {"queued", "paused"}
-    assert engine.resume(run["id"], background=False)["status"] == "complete"
+        run = engine.create(REQUEST, lightweight=True)
+        assert run['status'] == 'queued'
+    assert run['id'] in engine.controls and not engine.workers
+    from tracking.test_automatic_continuation import until, cleanup
+    try:
+        until(lambda: engine.status(run['id'])['status'] == 'complete')
+    finally:
+        cleanup(engine, run['id'])
 
 
 def test_restart_keeps_unfinished_query_checkpoint_and_resume_collects_it(tmp_path):
