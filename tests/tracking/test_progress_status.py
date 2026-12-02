@@ -13,6 +13,7 @@ from app.routes.tracking import build_tracking_router
 from app.tracking import storage
 from tracking.test_backend_manager import Provider, manager
 from tracking.test_run_admission import BlockingProvider, REQUEST
+from tracking.test_automatic_continuation import until, cleanup
 
 
 BASE = "/api/tracking/runs"
@@ -121,19 +122,13 @@ def test_create_and_resume_status_replies_do_not_project_full_result(tmp_path, m
             assert provider.entered.wait(5)
             worker = engine.workers[run_id]
             provider.release.set()
-            worker.join(5)
-            assert not worker.is_alive()
-            assert http.get(f"{BASE}/{run_id}/status").json()["status"] == "paused"
-
-            provider.fail = False
-            provider.entered.clear()
-            provider.release.clear()
+            until(lambda: engine.status(run_id).get('retry', {}).get('attempt') == 1)
+            assert worker.is_alive()
+            assert http.get(f"{BASE}/{run_id}/status").json()["status"] == "running"
             resumed = http.post(f"{BASE}/{run_id}/resume?view=status")
             assert resumed.status_code == 202
             assert_small(resumed.json(), run_id)
-            assert provider.entered.wait(5)
-            worker = engine.workers[run_id]
-            provider.release.set()
+            provider.fail = False
             worker.join(5)
             assert not worker.is_alive()
             assert http.get(f"{BASE}/{run_id}/status").json()["status"] == "complete"
@@ -141,7 +136,7 @@ def test_create_and_resume_status_replies_do_not_project_full_result(tmp_path, m
             provider.release.set()
             worker = engine.workers.get(run_id)
             if worker:
-                worker.join(5)
+                cleanup(engine, run_id)
 
 
 def test_real_collection_reports_held_discovery_hydration_and_analysis(tmp_path):

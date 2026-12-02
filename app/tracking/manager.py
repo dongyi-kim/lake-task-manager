@@ -52,6 +52,12 @@ class TrackingManager:
         self._collector_lock = threading.Lock()
         self._pending_runs = deque()
         self._runner = None
+        self._automatic = set()
+        self._queue_wakeup = threading.Event()
+        self._next_dispatch_attempt = 0.0
+        for run_id in self.store.pending(self.scope()):
+            self._reserve(run_id)
+            self._start(run_id, background=True)
 
     def authorize(self):
         me = self.client.current_user_for_authorization()
@@ -126,7 +132,7 @@ class TrackingManager:
         request = self.validate(body)
         _, upper = period_bounds(request["startDate"], request["endDate"])
         now = datetime.now(KST).isoformat()
-        snapshot = {"id": uuid4().hex, "status": "queued", "request": request, "asOf": upper.isoformat(),
+        snapshot = {"id": uuid4().hex, "status": "queued", "autoContinue": bool(background), "request": request, "asOf": upper.isoformat(),
                     "createdAt": now, "updatedAt": now, "summary": {}, "coverage": {"complete": False, "queriesComplete": False,
                         "issuesTotal": 0, "issuesComplete": 0, "historyComplete": False, "commentsComplete": False, "missing": []},
                     "metrics": {"restRequests": 0, "requestBytes": 0, "responseBytes": 0, "retries": 0,
@@ -150,6 +156,7 @@ class TrackingManager:
         stored_owner, stored_scope, snapshot = self.store.status(run_id)
         if (owner, scope) != (stored_owner, stored_scope):
             raise PermissionError("다른 Jira 계정 또는 연결의 수집 결과입니다.")
+        self._ensure_runner()
         return snapshot
 
     def status(self, run_id):
@@ -181,6 +188,7 @@ class TrackingManager:
 
     def list(self, *, lightweight=False):
         owner, scope = self.authorize()
+        self._ensure_runner()
         if lightweight:
             return self.store.recent(owner, scope, lightweight=True)
         self.result_slots.acquire()
@@ -202,61 +210,169 @@ class TrackingManager:
             if self.controls.get(run_id) is reservation:
                 self.controls.pop(run_id, None)
                 self.workers.pop(run_id, None)
+                self._automatic.discard(run_id)
                 self._pending_runs = deque(item for item in self._pending_runs if item[0] != run_id)
                 if self._active_run == run_id:
                     self._active_run = None
+                self._queue_wakeup.set()
 
     def _execute(self, run_id):
         signal = self.controls[run_id]
+        automatic = run_id in self._automatic
         try:
             with self._collector_lock:
+                if automatic:
+                    check_collection_pressure()
+                    owner, scope, _ = self.store.status(run_id)
+                    if self.authorize() != (owner, scope):
+                        raise PermissionError("수집 중 Jira 계정 또는 연결이 변경되었습니다.")
                 while not signal.is_set():
                     try:
                         resource_pressure.check()
                         break
                     except UpstreamBusy:
-                        time.sleep(.2)
+                        signal.wait(.2)
                 if not signal.is_set():
                     with self.lock:
                         self._active_run = run_id
                     self._work(run_id)
         except Exception as exc:
             # Setup (plan/checkpoint loading) precedes _work's collection try.
-            # Preserve the latest durable groups and expose an explicit retry.
+            # No raw graph is needed to keep an accepted job alive after setup failure.
             owner, scope, _ = self.store.status(run_id)
-            self.store.set_state(run_id, owner, scope, "cancelled" if signal.is_set() else "paused",
+            auth = isinstance(exc, SessionExpired) and (not isinstance(exc, UpstreamError) or exc.status == 401)
+            self.store.set_state(run_id, owner, scope, "cancelled" if signal.is_set() else "running" if automatic else "paused",
                 [{"source": "runtime", "reason": type(exc).__name__,
-                  "message": str(exc) if isinstance(exc, limits.TrackingLimitReached) else "수집이 중단되었습니다. 이어서 수집할 수 있습니다."}])
+                  "needLogin": auth, "message": "저장된 수집 지점에서 자동으로 다시 시도합니다." if automatic
+                  else str(exc) if isinstance(exc, limits.TrackingLimitReached) else "수집이 중단되었습니다. 이어서 수집할 수 있습니다."}])
         finally:
-            self._release(run_id, signal)
+            if not automatic:
+                self._release(run_id, signal)
+
+    def retry_delay(self, attempt):
+        return min(30, 2 ** min(max(0, attempt - 1), 5))
+
+    def _retry(self, run_id, signal):
+        """Yield the collector while retaining only compact accepted-job metadata."""
+        owner, scope, state = self.store.status(run_id)
+        if signal.is_set() or state['status'] == 'cancelled':
+            self.store.set_state(run_id, owner, scope, 'cancelled')
+            return None
+        if state['status'] == 'complete':
+            return None
+        attempt = (state.get('metrics') or {}).get('automaticRetries', 0) + 1
+        delay = self.retry_delay(attempt)
+        error = next(iter(state.get('errors') or []), {})
+        auth = error.get('needLogin') is True
+        state['status'] = 'running'
+        state['metrics']['retries'] = state['metrics'].get('retries', 0) + 1
+        state['metrics']['automaticRetries'] = attempt
+        state['updatedAt'] = datetime.now(KST).isoformat()
+        state['retry'] = {'attempt': attempt, 'reason': error.get('reason', 'IncompleteSource'),
+                          'nextAttemptAt': (datetime.now(KST) + timedelta(seconds=delay)).isoformat(), 'needLogin': auth}
+        with self.store.lock:
+            if signal.is_set():
+                self.store.set_state(run_id, owner, scope, 'cancelled')
+                return None
+            self.store.save_status(run_id, state)
+        return time.monotonic() + delay
 
     def _start(self, run_id, *, background):
+        if background:
+            # Checkpoint persistence may hold the store lock; never hold the
+            # control lock while waiting for that write (cancel must signal now).
+            with self.store.lock:
+                _, _, state = self.store.status(run_id)
+                if state['status'] not in {'complete', 'cancelled'} and (
+                        not state.get('autoContinue') or state['status'] in {'paused', 'partial'}):
+                    state['autoContinue'] = True
+                    state['status'] = 'queued'
+                    state['errors'] = []
+                    self.store.save_status(run_id, state)
+            if state['status'] in {'complete', 'cancelled'}:
+                self._release(run_id, self.controls[run_id])
+                return
         with self.lock:
             if background:
+                self._automatic.add(run_id)
                 context = copy_context()
                 # Accepted durable jobs outlive the HTTP connection that created
                 # them. Their explicit Tracking cancel signal owns cancellation.
                 context.run(request_cancelled.set, None)
-                self._pending_runs.append((run_id, context))
-                if self._runner is None or not self._runner.is_alive():
-                    self._runner = threading.Thread(target=self._drain, daemon=True, name="tracking-collector")
-                    self.workers[run_id] = self._runner
-                    self._runner.start()
-                else:
+                self._pending_runs.append((run_id, context, 0))
+                self._queue_wakeup.set()
+                self._ensure_runner()
+                if self._runner is not None:
                     self.workers[run_id] = self._runner
                 return
         self._execute(run_id)
 
+    def _ensure_runner(self):
+        with self.lock:
+            if not self._pending_runs or self._runner is not None and self._runner.is_alive():
+                return
+            now = time.monotonic()
+            if now < self._next_dispatch_attempt:
+                return
+            try:
+                runner = threading.Thread(target=self._drain, daemon=True, name='tracking-collector')
+                runner.start()
+            except (RuntimeError, OSError, MemoryError):
+                # The request is already durable. A later control read/new request
+                # retries dispatch without asking the user to recreate the job.
+                self._runner = None
+                self._next_dispatch_attempt = now + 1
+                return
+            self._next_dispatch_attempt = 0.0
+            self._runner = runner
+            for run_id, _, _ in self._pending_runs:
+                if run_id in self.controls:
+                    self.workers[run_id] = runner
+
     def _drain(self):
         while True:
+            item = None
             with self.lock:
                 if not self._pending_runs:
                     self._runner = None
                     return
-                run_id, context = self._pending_runs.popleft()
-                if run_id not in self.controls:
-                    continue
-            context.run(self._execute, run_id)
+                now = time.monotonic()
+                for index, candidate in enumerate(self._pending_runs):
+                    signal = self.controls.get(candidate[0])
+                    if signal is None or signal.is_set() or candidate[2] <= now:
+                        item = candidate
+                        del self._pending_runs[index]
+                        break
+                if item is None:
+                    delay = max(0, min(candidate[2] for candidate in self._pending_runs) - now)
+                    self._queue_wakeup.clear()
+            if item is None:
+                self._queue_wakeup.wait(delay)
+                continue
+            run_id, context, _ = item
+            signal = self.controls.get(run_id)
+            if signal is None:
+                continue
+            try:
+                if not signal.is_set():
+                    _, _, state = self.store.status(run_id)
+                    if state.get('retry', {}).get('needLogin'):
+                        probe = getattr(self.client, 'proactive_auth_probe', None)
+                        if callable(probe):
+                            context.run(probe, force=True, wait=False)
+                    context.run(self._execute, run_id)
+                due = self._retry(run_id, signal)
+            except Exception as exc:
+                from app.infra.runtime_diagnostics import record_failure
+                record_failure('tracking', exc)
+                due = None if signal.is_set() else time.monotonic() + 30
+            with self.lock:
+                if self._active_run == run_id:
+                    self._active_run = None
+                if due is not None and not signal.is_set():
+                    self._pending_runs.append((run_id, context, due))
+                else:
+                    self._release(run_id, signal)
 
     def resume(self, run_id, *, background=True, lightweight=False):
         # Inspect status without decoding any raw/source/analysis checkpoint.
@@ -309,6 +425,7 @@ class TrackingManager:
                 signal = self.controls.get(run_id)
                 if signal is not None:
                     signal.set()
+                    self._queue_wakeup.set()
             self.store.set_state(run_id, owner, scope, "cancelled")
         return self._reply(run_id, lightweight)
 
@@ -342,6 +459,7 @@ class TrackingManager:
         start, _ = period_bounds(request["startDate"], request["endDate"])
         upper = instant(snapshot["asOf"])
         snapshot["status"] = "running"
+        snapshot.pop('retry', None)
         snapshot["errors"] = []
         analyzed = dict(cp.get("analyzed") or {})
         preserve_checkpoint = False
@@ -687,28 +805,50 @@ class TrackingManager:
                     snapshot["coverage"]["complete"] = False
                     snapshot["coverage"]["missing"] += [{"issueKey": k, "source": "hierarchy", "reason": "unavailable"} for k in set(cp["hierarchyMissing"])]
                     snapshot["summary"]["provisional"] = True
-                snapshot["status"] = "complete" if snapshot["coverage"]["complete"] else "partial"
+                snapshot["status"] = "complete" if snapshot["coverage"]["complete"] else "running" if run_id in self._automatic else "partial"
                 progress("complete" if snapshot["status"] == "complete" else "publishing", len(analyzed), len(rows))
         except (limits.TrackingLimitReached, CollectionPressure) as exc:
             # Saving or projecting the same oversized graph again would amplify
             # the pressure. Keep the last committed page and publish only status.
             preserve_checkpoint = True
-            self.store.set_state(run_id, owner, scope, "cancelled" if signal.is_set() else "paused",
-                [{"source": "capacity", "reason": type(exc).__name__, "message": str(exc)}])
+            self.store.set_state(run_id, owner, scope, "cancelled" if signal.is_set() else "running" if run_id in self._automatic else "paused",
+                [{"source": "capacity", "reason": type(exc).__name__, "message":
+                  "처리 한도로 아직 완료하지 못했습니다. 요청을 유지하고 자동으로 다시 시도합니다."
+                  if run_id in self._automatic else str(exc)}])
         except CancelledError:
             snapshot["status"] = "cancelled"
             preserve_checkpoint = True
             self.store.set_state(run_id, owner, scope, "cancelled")
         except (SessionExpired, UpstreamUnavailable, PermissionError) as exc:
-            snapshot["status"] = "paused"
-            snapshot["errors"] = [{"source": "jira", "reason": type(exc).__name__, "needLogin": isinstance(exc, SessionExpired),
-                                   "message": "Jira 연결 또는 권한을 확인한 뒤 이어서 수집해 주세요."}]
-            publish(bool(cp["queries"].get("candidates", {}).get("complete")))
+            snapshot["status"] = "running" if run_id in self._automatic else "paused"
+            snapshot["errors"] = [{"source": "jira", "reason": type(exc).__name__,
+                                   "needLogin": isinstance(exc, SessionExpired) and (not isinstance(exc, UpstreamError) or exc.status == 401),
+                                   "message": "연결·인증 복구를 기다리며 자동으로 다시 시도합니다." if run_id in self._automatic else
+                                   "Jira 연결 또는 권한을 확인한 뒤 이어서 수집해 주세요."}]
+            if run_id in self._automatic:
+                preserve_checkpoint = True
+                self.store.set_state(run_id, owner, scope, snapshot['status'], snapshot['errors'])
+            else:
+                publish(bool(cp["queries"].get("candidates", {}).get("complete")))
         except Exception as exc:
-            snapshot["status"] = "partial"
+            snapshot["status"] = "running" if run_id in self._automatic else "partial"
             snapshot["errors"] = [{"source": "collection", "reason": type(exc).__name__,
-                                   "message": str(exc) if isinstance(exc, (ValueError, IncompleteSource)) else "수집을 완료하지 못했습니다. 이어서 수집할 수 있습니다."}]
-            publish(False)
+                                   "message": str(exc) if isinstance(exc, (ValueError, IncompleteSource)) else
+                                   "저장된 지점에서 자동으로 수집을 이어갑니다." if run_id in self._automatic else
+                                   "수집을 완료하지 못했습니다. 이어서 수집할 수 있습니다."}]
+            if run_id in self._automatic:
+                preserve_checkpoint = True
+                self.store.set_state(run_id, owner, scope, snapshot['status'], snapshot['errors'])
+            else:
+                publish(False)
         finally:
-            if not preserve_checkpoint:
+            if preserve_checkpoint and run_id in self._automatic:
+                # Failed REST attempts still count; retain only metadata under pressure.
+                with self.store.lock:
+                    _, _, current = self.store.status(run_id)
+                    current['metrics'] = snapshot['metrics']
+                    current['metrics']['elapsedMs'] = initial_elapsed + round((time.monotonic() - started) * 1000)
+                    current['updatedAt'] = datetime.now(KST).isoformat()
+                    self.store.save_status(run_id, current)
+            elif not preserve_checkpoint:
                 persist()

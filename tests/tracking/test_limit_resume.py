@@ -4,9 +4,10 @@ import threading
 from app.tracking import limits
 from tracking.test_backend_manager import Provider, manager
 from tracking.test_run_admission import REQUEST
+from tracking.test_automatic_continuation import until, cleanup
 
 
-def test_source_limit_pauses_real_worker_and_restart_resumes_exact_comment_offset(tmp_path, monkeypatch):
+def test_source_limit_keeps_real_worker_active_and_retries_exact_comment_offset(tmp_path, monkeypatch):
     bodies = ["accepted-first:" + "가" * 100 + ":first-tail",
               "oversized-second:" + "X" * 8192 + ":second-tail"]
 
@@ -51,21 +52,17 @@ def test_source_limit_pauses_real_worker_and_restart_resumes_exact_comment_offse
         assert checkpoint["commentsComplete"] is False
 
         provider.release_second.set()
-        worker.join(5)
-        assert not worker.is_alive()
+        until(lambda: engine.status(run_id).get('retry', {}).get('reason') == 'TrackingLimitReached')
         paused = engine.status(run_id)
-        assert paused["status"] == "paused" and paused["coverage"]["complete"] is False
+        assert paused["status"] == "running" and paused["coverage"]["complete"] is False
         assert paused["errors"][0]["source"] == "capacity"
         assert paused["errors"][0]["reason"] == "TrackingLimitReached"
-        assert engine.workers == engine.controls == {} and engine._active_run is None
+        assert worker.is_alive() and engine._active_run is None
         assert raw_checkpoint(engine, run_id) == accepted
-        assert provider.offsets == [0, 1]
-
-        restarted = manager(tmp_path, provider)
-        assert restarted.status(run_id)["status"] == "paused"
-        assert raw_checkpoint(restarted, run_id) == accepted
+        assert provider.offsets[0] == 0 and set(provider.offsets[1:]) == {1}
         monkeypatch.setattr(limits, "MAX_SOURCE_BYTES", 16384)
-        complete = restarted.resume(run_id, background=False)
+        until(lambda: engine.status(run_id)['status'] == 'complete')
+        complete = engine.get(run_id)
         assert complete["id"] == run_id and complete["asOf"] == paused["asOf"]
         assert complete["status"] == "complete" and complete["coverage"]["complete"] is True
         comments = sorted((event for event in complete["events"] if event["kind"] == "comment"),
@@ -73,13 +70,14 @@ def test_source_limit_pauses_real_worker_and_restart_resumes_exact_comment_offse
         assert [event["commentId"] for event in comments] == ["1", "2"]
         assert [event["body"] for event in comments] == bodies
         assert complete["summary"]["comments"] == 2
-        retained = restarted.store.read(run_id)[3]["sources"]["P-1"]
+        retained = engine.store.read(run_id)[3]["sources"]["P-1"]
         assert [row["body"] for row in retained["comments"]] == bodies
         assert retained["commentsComplete"] is True
         assert [page["rowCount"] for page in retained["commentPages"]] == [1, 1]
-        assert provider.offsets == [0, 1, 1]
-        assert restarted.workers == restarted.controls == {} and restarted._active_run is None
+        assert provider.offsets.count(0) == 1 and set(provider.offsets[1:]) == {1}
+        worker.join(2)
+        assert engine.workers == engine.controls == {} and engine._active_run is None
     finally:
         provider.release_second.set()
         if worker:
-            worker.join(5)
+            cleanup(engine, run_id)

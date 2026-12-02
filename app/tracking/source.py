@@ -6,7 +6,7 @@ import json
 import time
 from contextlib import contextmanager
 
-from app.auth.base import UpstreamError
+from app.auth.base import UpstreamError, UpstreamResponseTooLarge
 from app.tracking import limits
 from app.tracking.storage import encode, encoded_size
 
@@ -131,6 +131,27 @@ class TrackingSource:
         self.source_times.append(fetched)
         return result
 
+    def page_read(self, path, params, checkpoint):
+        """Reduce oversized pages at the same offset; never truncate accepted evidence."""
+        params = {**params, 'maxResults': min(params['maxResults'], checkpoint.get('pageSize', params['maxResults']))}
+        while True:
+            try:
+                return self.read(path, params)
+            except (limits.TrackingLimitReached, UpstreamResponseTooLarge) as exc:
+                if isinstance(exc, limits.TrackingLimitReached) and exc.kind != 'source':
+                    raise
+                if params['maxResults'] <= 1:
+                    raise
+                params['maxResults'] = checkpoint['pageSize'] = max(1, params['maxResults'] // 2)
+                self.metrics['retries'] = self.metrics.get('retries', 0) + 1
+
+    @staticmethod
+    def restart_pages(checkpoint, keys, save):
+        for key in keys:
+            checkpoint.pop(key, None)
+        save()
+        raise IncompleteSource('수집 도중 원본이 변경되어 해당 조회의 페이지를 다시 맞춥니다.')
+
     def statuses(self):
         rows = self.cached("statuses", {}, lambda: self.read("/rest/api/2/status"), self.COOL_TTL)
         result = {}
@@ -177,7 +198,7 @@ class TrackingSource:
             if expand and checkpoint.get("expandSupported", True):
                 params["expand"] = "changelog"
             try:
-                page = self.read("/rest/api/2/search", params)
+                page = self.page_read("/rest/api/2/search", params, checkpoint)
             except UpstreamError as exc:
                 # Some DC extensions reject expand outright rather than ignore it.
                 if exc.status != 400:
@@ -194,23 +215,27 @@ class TrackingSource:
                 else:
                     raise
                 try:
-                    page = self.read("/rest/api/2/search", params)
+                    page = self.page_read("/rest/api/2/search", params, checkpoint)
                 except UpstreamError as fallback_exc:
                     if fallback_exc.status != 400 or "comment" not in params["fields"].split(","):
                         raise
                     params["fields"] = ",".join(f for f in params["fields"].split(",") if f != "comment")
                     checkpoint["commentSupported"] = False
-                    page = self.read("/rest/api/2/search", params)
+                    page = self.page_read("/rest/api/2/search", params, checkpoint)
             rows, total = page.get("issues"), page.get("total")
             if not isinstance(rows, list) or type(total) is not int or total < 0 or page.get("startAt", offset) != offset:
                 raise IncompleteSource("검색 페이지의 전체 개수를 확인할 수 없습니다.")
             if checkpoint.get("total") is not None and checkpoint["total"] != total:
-                raise IncompleteSource("검색 도중 대상이 변경되었습니다. 새 조회가 필요합니다.")
+                self.restart_pages(checkpoint, ('pages', 'issues', 'total', 'complete'), save)
             previous = {row["key"] for row in checkpoint.get("issues", [])}
+            if any(row.get('key') in previous for row in rows):
+                self.restart_pages(checkpoint, ('pages', 'issues', 'total', 'complete'), save)
             if len({row.get("key") for row in rows}) != len(rows) or any(not row.get("key") or row.get("key") in previous for row in rows):
                 raise IncompleteSource("검색 페이지에 중복되거나 식별할 수 없는 항목이 있습니다.")
             if not rows and offset < total:
                 raise IncompleteSource("검색 결과가 전체 개수보다 일찍 끝났습니다.")
+            if offset + len(rows) > total:
+                raise IncompleteSource("검색 전체 개수가 일치하지 않습니다.")
             limits.require_count(total, limits.MAX_CANDIDATES, "candidates")
             fetched_at = self.source_times[-1] if self.source_times else time.time()
             page["_trackingFetchedAt"] = fetched_at
@@ -230,8 +255,6 @@ class TrackingSource:
             save()
             if not rich:
                 self.progress("discovery", offset + len(rows), total)
-            if offset + len(rows) > total:
-                raise IncompleteSource("검색 전체 개수가 일치하지 않습니다.")
         self.store.put_source(cache_key, checkpoint, self.HOT_TTL)
         return checkpoint["issues"]
 
@@ -301,16 +324,17 @@ class TrackingSource:
         else:
             while True:
                 offset = sum(page["rowCount"] for page in pages)
-                page = self.read("/rest/api/2/issue/" + raw["key"] + "/comment", {"startAt": offset, "maxResults": 25})
+                page = self.page_read("/rest/api/2/issue/" + raw["key"] + "/comment", {"startAt": offset, "maxResults": 25}, cp)
                 rows, total = page.get("comments"), page.get("total")
                 if not isinstance(rows, list) or type(total) is not int or page.get("startAt", offset) != offset:
                     cp["commentsComplete"] = False
                     break
                 if pages and pages[0].get("total") != total:
-                    cp["commentsComplete"] = False
-                    break
+                    self.restart_pages(cp, ('commentPages', 'comments', 'commentsComplete', 'total'), save)
                 ids = [str(c.get("id")) for c in cp.get("comments", [])] if pages else []
                 new_ids = [str(c.get("id")) for c in rows if c.get("id") is not None]
+                if set(ids).intersection(new_ids):
+                    self.restart_pages(cp, ('commentPages', 'comments', 'commentsComplete', 'total'), save)
                 if len(new_ids) != len(rows) or len(set(ids + new_ids)) != len(ids) + len(rows):
                     cp["commentsComplete"] = False
                     break

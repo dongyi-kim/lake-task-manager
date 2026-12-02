@@ -13,7 +13,7 @@ export default `
         <div class="rf-picker-list"><label v-for="option in pickerOptions" :key="option.id"><input type="checkbox" :checked="isSelected(kind,option.id)" @change="toggleValue(kind,option.id)"><span>{{ option.name }}</span></label><p v-if="!pickerOptions.length">일치하는 대상이 없습니다.</p></div><button type="button" class="rf-primary" @click="picker = ''">선택 완료</button>
       </div>
     </div>
-    <button type="submit" class="rf-primary" :disabled="!!validation || busy || !optionsLoaded">{{ busy ? '수집 중…' : '조회' }}</button>
+    <button type="submit" class="rf-primary" :disabled="!!validation || pending || !optionsLoaded">{{ pending ? '요청 중…' : progressView.active ? '새 조회 추가' : '조회' }}</button>
     <div class="rf-query-actions" role="group" aria-label="저장 결과와 보고서">
       <button type="button" @click="showOverlay('history')" :disabled="!recent.length">이전 조회</button>
       <button type="button" @click="showOverlay('ai')" :disabled="!run">AI 요약</button>
@@ -39,7 +39,7 @@ export default `
     <p v-if="progressView.message" class="rf-collection-note">{{ progressView.message }}</p>
     <p v-if="collectionError" class="rf-collection-note">{{ collectionError }}</p>
   </section>
-  <div v-if="pollError" class="rf-alert" role="alert">{{ pollError }} 상태 연결이 끊겨도 서버 수집은 계속될 수 있습니다. <button @click="refreshCollection" :disabled="pending">상태 다시 확인</button></div>
+  <div v-if="pollError" class="rf-alert" role="alert">{{ pollError }} 상태 연결을 자동으로 다시 확인합니다. 서버 수집 요청은 유지됩니다. <button @click="refreshCollection" :disabled="pending">지금 확인</button></div>
   <template v-if="run">
     <div class="rf-run-status" :class="{'is-partial':provisional}"><span class="rf-status-dot"></span><strong>{{ previousResult ? '화면: 이전 조회 결과' : '화면: 저장 결과' }}</strong><span>{{ dateLabel(run.request?.startDate) }} — {{ dateLabel(run.request?.endDate) }}</span><span>{{ observationLabel }}</span>
       <span v-if="provisional">확인된 활동만 표시 · 잠정 집계</span><span v-if="changedRequest" class="rf-draft">조건 변경됨 · 조회 시 적용</span>
