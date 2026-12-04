@@ -1,5 +1,6 @@
 import { CacheMemo } from "./cacheMemo.js";
 import { RequestPool } from "./requestPool.js";
+import { PriorityControls } from "./priorityControls.js";
 import { rememberDraftContext } from "./draftIdentity.js";
 import { createAuthRecovery } from "./apiAuth.js";
 // api.js — 백엔드 리소스 호출 래퍼. 401 needLogin 을 전역 이벤트로 알린다(LoginOverlay 가 수신).
@@ -7,26 +8,29 @@ import { createAuthRecovery } from "./apiAuth.js";
 // updated: 2026-07-09
 import { clearPendingMutation, loadPendingMutation, newMutationId,
          savePendingMutation } from "./mutationId.js";
-// A dispatch deadline covers network/auth/retries and body parsing after queue admission.
+// The deadline covers network/retries/body parsing; queue and auth waits are separate.
 // Slow Jira waits asynchronously; the request pools keep admitted work bounded.
 const REQUEST_TIMEOUT_MS = 240 * 1000;
 const TIMELINE_TIMEOUT_MS = 240 * 1000;
 const readPool = new RequestPool(6);
 const writePool = new RequestPool(2);
 const controlPool = new RequestPool(2);
-// A 401 owner keeps its lane permit while awaiting recovery. The probe must
-// therefore have its own bounded lane, independent of those waiting owners.
-const authProbePool = new RequestPool(1);
-// HTTP/1 browsers have six connections per origin. Reserve two for controls,
-// across both ordinary reads/writes and NDJSON response bodies.
-const businessNetworkPool = new RequestPool(3);
+// Six HTTP/1 connections: four payloads, one auth/refresh and one fast
+// management request. Metadata and edit reads also consume the payload budget.
+const fastManagement = new PriorityControls();
+const authNetworkPool = new RequestPool(1);
+const payloadNetworkPool = new RequestPool(4);
+const businessNetworkPool = new RequestPool(2);
 const writeNetworkPool = new RequestPool(1);
 const editReadPool = new RequestPool(1);
+const refreshReadPool = new RequestPool(2);
+const fastManagementPath = path => /^\/api\/(?:login|status|update|health\/live|app\/(?:open|quit|update-restart|rev))\/?(?:\?|$)/.test(path);
+const slowManagementPath = path => /^\/api\/(?:auth\/|refresh\/?(?:\?|$))/.test(path);
 const editReadPath = path => /^\/api\/ticket\/[^/?]+\/(?:editmeta|menu)(?:\?|$)/.test(path)
   || /^\/api\/ticket\/[^/?]+\?fresh=1(?:&|$)/.test(path);
 
 const authRecovery = createAuthRecovery({
-  probe: () => req("/api/auth/probe?recover=1", { method: "POST", timeoutMs: REQUEST_TIMEOUT_MS }),
+  probe: signal => req("/api/auth/probe?recover=1", { method: "POST", signal, timeoutMs: REQUEST_TIMEOUT_MS }),
   loginRequired: () => { watchAuth(); window.dispatchEvent(new CustomEvent("need-login", { detail: { silentFailed: true } })); },
   recovered: () => window.dispatchEvent(new CustomEvent("auth-ok")),
 });
@@ -53,34 +57,42 @@ function authError(body, recovery) {
   return error;
 }
 
-async function fetchWithAuth(path, options) {
-  const generation = authRecovery.generation;
-  let response = await fetch(path, options);
-  if (response.status !== 401) return response;
-  let b = {}; try { b = await response.clone().json(); } catch (_) { /* non-JSON rejection */ }
-  // Confluence reads already attempted service-specific silent renewal on the server.
-  // Never recover Jira or discard its healthy session because this other service expired.
-  if (b.service === "confluence") {
-    const error = new Error(b.error || "Confluence 인증을 확인해 주세요.");
-    error.status = 401; error.service = "confluence"; error.needLogin = !!b.needLogin;
-    error.reason = b.reason || 'authentication';
-    throw error;
-  }
-  let recovery = null;
-  if (b.needLogin && !authControlPath(path)) {
-    try { recovery = await authRecovery.recover(generation, options.signal); }
-    catch (error) { error.authRejected = true; error.uncertain = !!b.uncertain; throw error; }
-    // A 401 cannot prove that every step of a compound write was rejected. Preserve its exact
-    // mutation ID and draft; only a caller using the receipt contract may explicitly retry it.
-    if (recovery.ok && /^(GET|HEAD)$/.test(String(options.method || "GET").toUpperCase())) {
-      response = await fetch(path, options);
-      if (response.status !== 401) return response;
-      try { b = await response.clone().json(); } catch (_) { b = {}; }
-      recovery = null; // one retry is the limit, even if renewal appeared successful
-      if (b.needLogin) authRecovery.requireLogin();
+async function fetchWithAuth(path, options, waitForRecovery = fn => fn()) {
+  const safe = /^(GET|HEAD)$/.test(String(options.method || "GET").toUpperCase())
+    || (path === '/api/refresh' && options.method === 'POST');
+  for (let attempt = 0; ; attempt++) {
+    const generation = authRecovery.generation;
+    const response = await fetch(path, options);
+    if (response.status !== 401) return response;
+    let b = {};
+    try { b = await withinRequest(response.clone().json(), options.signal); }
+    catch (error) { if (options.signal?.aborted) throw error; }
+    if (b.service === "confluence") {
+      const error = new Error(b.error || "Confluence 인증을 확인해 주세요.");
+      error.status = 401; error.service = "confluence"; error.needLogin = !!b.needLogin;
+      error.reason = b.reason || 'authentication';
+      throw error;
     }
+    let recovery = null;
+    if (b.needLogin && !authControlPath(path)) {
+      if (safe) {
+        await waitForRecovery(async () => {
+          if (attempt) {
+            let timer;
+            try { await withinRequest(new Promise(resolve => { timer = setTimeout(resolve, 1000); }), options.signal); }
+            finally { clearTimeout(timer); }
+          }
+          return authRecovery.wait(generation, options.signal);
+        });
+        continue;
+      }
+      // A compound write may have changed Jira before failing. Keep its original
+      // mutation receipt; only an explicit receipt-aware retry can resubmit it.
+      try { recovery = await authRecovery.recover(generation, options.signal); }
+      catch (error) { error.authRejected = true; error.uncertain = !!b.uncertain; throw error; }
+    }
+    throw authError(b, recovery);
   }
-  throw authError(b, recovery);
 }
 
 // Body readers and retry waits must share fetch's cancellation/deadline, even if a transport
@@ -95,7 +107,14 @@ function withinRequest(pending, signal) {
   });
 }
 
-async function req(path, opts) {
+function req(path, opts) {
+  if (fastManagementPath(path)) return fastManagement.run(
+    signal => request(path, { ...opts, signal }), opts?.signal,
+    /^\/api\/status\/?(?:\?|$)/.test(path) && /^(GET|HEAD)$/.test(String(opts?.method || 'GET').toUpperCase()));
+  return request(path, opts);
+}
+
+async function request(path, opts) {
   // 브라우저 fetch 기본값은 무한 대기다. 서버/SSO worker 가 비정상 상태여도 화면의 버튼과
   // 새로고침은 다시 눌릴 수 있어야 하므로 모든 요청에 상한을 둔다. 로그인·업로드처럼 사람이
   // 오래 기다리는 동작만 호출부에서 timeoutMs 를 넓힌다.
@@ -115,22 +134,49 @@ async function req(path, opts) {
   }
   o.signal = ctl.signal;
   const read = !mutation && /^(GET|HEAD)$/.test(String(o.method || 'GET').toUpperCase());
-  let timer, r, release, releaseNetwork, started = false;
+  let timer, r, release, releaseNetwork, releasePayload, started = false;
+  let remaining = timeoutMs, armedAt = 0;
+  const arm = () => {
+    armedAt = Date.now();
+    timer = setTimeout(() => { timedOut = true; ctl.abort(); }, Math.max(1, remaining));
+  };
+  const fast = fastManagementPath(path), slow = slowManagementPath(path);
+  const control = authControlPath(path) || /^\/api\/(?:health|app\/diagnostics)(?:[/?]|$)/.test(path)
+    || trackingControlPath(path, String(o.method || 'GET').toUpperCase());
+  const editRead = read && editReadPath(path);
+  const priorityRead = read && !!refreshPending;
+  const releaseConnection = () => {
+    releasePayload?.(); releasePayload = null;
+    releaseNetwork?.(); releaseNetwork = null;
+  };
+  const acquireConnection = async () => {
+    if (fast) return; // The outer PriorityControls lease covers headers and body.
+    if (slow) releaseNetwork = await authNetworkPool.acquire(ctl.signal);
+    else {
+      if (!control && !editRead && !priorityRead)
+        releaseNetwork = await (read ? businessNetworkPool : writeNetworkPool).acquire(ctl.signal);
+      releasePayload = await payloadNetworkPool.acquire(ctl.signal, priorityRead ? -1 : 0);
+    }
+  };
+  const waitForRecovery = async fn => {
+    clearTimeout(timer); remaining -= Date.now() - armedAt;
+    releaseConnection();
+    const result = await fn();
+    await acquireConnection();
+    arm();
+    return result;
+  };
   try {
-    const probe = /^\/api\/auth\/probe\/?(?:\?|$)/.test(path);
-    const control = authControlPath(path) || /^\/api\/(?:health|app\/diagnostics|app\/quit)(?:[/?]|$)/.test(path)
-      || trackingControlPath(path, String(o.method || 'GET').toUpperCase());
-    const editRead = read && editReadPath(path);
-    release = await (probe ? authProbePool : control ? controlPool : editRead ? editReadPool : read ? readPool : writePool).acquire(ctl.signal);
-    if (!control && !editRead) releaseNetwork = await (read ? businessNetworkPool : writeNetworkPool).acquire(ctl.signal);
-    // Waiting for our own queue is not a Jira timeout. Caller cancellation still
-    // removes an unstarted request; the network budget begins only at dispatch.
-    timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
+    if (!fast && !slow) release = await (priorityRead ? refreshReadPool : control ? controlPool
+      : editRead ? editReadPool : read ? readPool : writePool).acquire(ctl.signal);
+    await acquireConnection();
+    // Queue and auth waits do not spend the actual network response budget.
+    arm();
     for (let attempt = 0; ; attempt++) {
       ctl.signal.throwIfAborted();
       // Auth recovery owns its abort classification (in particular a rejected write).
       started = true;
-      r = await fetchWithAuth(path, o);
+      r = await fetchWithAuth(path, o, waitForRecovery);
       ctl.signal.throwIfAborted();
       if (r.ok) break;
       let body = {};
@@ -191,7 +237,7 @@ async function req(path, opts) {
     if (mutation && e && !e.status && !e.authRejected) e.uncertain = started;
     throw e;
   } finally {
-    releaseNetwork?.();
+    releaseConnection();
     release?.();
     clearTimeout(timer);
     if (callerSignal) callerSignal.removeEventListener("abort", abortFromCaller);
@@ -202,7 +248,8 @@ async function req(path, opts) {
  *  leaf resets it, while a filter change aborts immediately through the caller's signal. */
 async function streamNdjson(path, onEvent, signal) {
   const ctl = new AbortController();
-  let timedOut = false, timer = null, releaseNetwork;
+  let timedOut = false, timer = null, releaseNetwork, releasePayload, releasePriority;
+  const priority = !!refreshPending;
   const abortFromCaller = () => ctl.abort();
   if (signal) {
     if (signal.aborted) ctl.abort();
@@ -212,13 +259,24 @@ async function streamNdjson(path, onEvent, signal) {
     clearTimeout(timer);
     timer = setTimeout(() => { timedOut = true; ctl.abort(); }, REQUEST_TIMEOUT_MS);
   };
+  const acquireConnection = async () => {
+    if (!priority) releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
+    releasePayload = await payloadNetworkPool.acquire(ctl.signal, priority ? -1 : 0);
+  };
   try {
-    releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
+    if (priority) releasePriority = await refreshReadPool.acquire(ctl.signal);
+    await acquireConnection();
     ctl.signal.throwIfAborted();
     arm();
     const generation = authRecovery.generation;
     const response = await fetchWithAuth(path, {
       signal: ctl.signal, headers: { Accept: "application/x-ndjson" }, cache: "no-store",
+    }, async fn => {
+      clearTimeout(timer); releasePayload?.(); releasePayload = null;
+      releaseNetwork?.(); releaseNetwork = null;
+      await fn();
+      await acquireConnection();
+      arm();
     });
     if (!response.ok) throw new Error("HTTP " + response.status);
     const decoder = new TextDecoder();
@@ -266,6 +324,8 @@ async function streamNdjson(path, onEvent, signal) {
     if (timedOut) throw new Error("요청 시간이 초과되었습니다. 앱은 계속 실행 중이며 잠시 후 다시 시도할 수 있습니다.");
     throw error;
   } finally {
+    releasePriority?.();
+    releasePayload?.();
     releaseNetwork?.();
     clearTimeout(timer);
     if (signal) signal.removeEventListener("abort", abortFromCaller);
@@ -446,6 +506,7 @@ export const api = {
   }),
   authProbe: () => req("/api/auth/probe", { method: "POST", timeoutMs: 45 * 1000 }),
   recoverAuth: (signal) => authRecovery.recover(authRecovery.generation, signal),
+  waitForAuth: (signal) => authRecovery.wait(authRecovery.generation, signal),
   login: () => {
     const generation = ++_authGeneration;
     return req("/api/login", { method: "POST", timeoutMs: 30 * 1000 }).then(result => {

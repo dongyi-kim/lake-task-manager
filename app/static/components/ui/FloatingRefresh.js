@@ -17,63 +17,33 @@ export default {
   name: "FloatingRefresh",
   data() { return { busy: false, phase: "" }; },   // phase: '' | 'auth'(인증 중 — 말풍선 문구가 다르다)
   mounted() {
-    window.addEventListener("force-refresh-done", this._done = e => { this.busy = false; this.phase = ""; if (e.detail?.error) this._toast("error", "새로고침에 실패했습니다", e.detail.error.message); });
+    window.addEventListener("force-refresh-done", this._done = e => { if (!this._dispatched) return; this._dispatched = false; this.busy = false; this.phase = ""; if (e.detail?.error) this._toast("error", "새로고침에 실패했습니다", e.detail.error.message); });
   },
   unmounted() {
     window.removeEventListener("force-refresh-done", this._done);
-    clearTimeout(this._t);
+    this._authWait?.abort();
   },
   methods: {
     async go() {
       if (this.busy) return;
       this.busy = true;
-      let ok = false;
-      try { ok = await this.ensureAuth(); }
-      catch (e) { this._toast("error", "새로고침에 실패했습니다", (e && e.message) || String(e)); }
-      this.phase = "";
-      if (!ok) { this.busy = false; return; }
-      window.dispatchEvent(new CustomEvent("force-refresh"));
-      clearTimeout(this._t);
+      this._authWait = new AbortController();
+      try {
+        await this.ensureAuth();
+        this.phase = "";
+        this._dispatched = true;
+        window.dispatchEvent(new CustomEvent("force-refresh"));
+      } catch (error) {
+        this.busy = false; this.phase = "";
+        if (error?.name !== "AbortError") this._toast("error", "새로고침에 실패했습니다", error.message || String(error));
+      }
     },
 
-    /** 지금 받아도 되는 상태인가. 아니면 고칠 수 있는 만큼 고치고, 안 되면 이유를 말한다. */
     async ensureAuth() {
-      // /api/status 는 **Jira 를 타지 않는** 경량 상태다(mode: ok | offline | authenticating).
-      let st = null;
-      try { st = await api.raw("/api/status"); } catch (e) { st = null; }
-      if (!st) {
-        // 우리 앱 서버조차 안 닿는다 — Jira 문제와 구분해서 말해야 사용자가 헛짚지 않는다.
-        this._toast("error", "앱 서버에 연결할 수 없습니다",
-                    "앱이 종료되었거나 재시작 중일 수 있습니다. 창을 닫고 다시 실행해 주세요.");
-        return false;
-      }
-      if (st.mode === "offline") {
-        // 망이 안 닿으면 재인증도 무의미하다 — 기다리는 것 말곤 할 수 있는 게 없다.
-        this._toast("error", "사내망에 연결되지 않았습니다",
-                    "VPN·사내망 연결을 확인해 주세요. 연결되면 자동으로 최신 데이터를 받아옵니다.");
-        return false;
-      }
-      if (st.mode === "degraded") {
-        this._toast("error", "Jira 응답이 지연되고 있습니다",
-                    "앱은 정상 실행 중입니다. 잠시 후 다시 누르면 자동으로 새 연결을 시도합니다.");
-        return false;
-      }
-      if (!st.needLogin) return true;                        // 정상 — 바로 받는다
-
       this.phase = "auth";
-      this._toast("info", "Jira 연결을 복구합니다", "백그라운드에서 연결을 확인합니다…", 5000);
-      let r = null;
-      try { r = await api.recoverAuth(); }
-      catch (e) {
-        this._toast("error", "로그인에 실패했습니다", (e && e.message) || "잠시 후 다시 시도해 주세요.");
-        return false;
-      }
-      if (!(r && r.ok)) {
-        this._toast("info", r?.needLogin ? "Jira 로그인이 필요합니다" : "Jira 연결을 확인하고 있습니다",
-                    r?.needLogin ? "연결 안내 또는 설정의 로그인 버튼을 눌러 주세요." : "잠시 후 다시 시도해 주세요.");
-        return false;
-      }
-      return true;
+      // A cached healthy status cannot prove the queued request's session is
+      // still valid. Keep this intent until a fresh probe/login confirms it.
+      await api.waitForAuth(this._authWait.signal);
     },
 
     /** key 를 주어 연타해도 같은 알림이 쌓이지 않게 한다. */
@@ -83,7 +53,7 @@ export default {
   },
   template: `
   <button class="fab-refresh" :class="{ busy, auth: phase === 'auth' }" @click="go"
-          :title="phase === 'auth' ? '인증하는 중…'
+          :title="phase === 'auth' ? '연결·인증 확인 중 — 복구되면 새로고침을 이어갑니다'
                   : (busy ? '다시 받는 중…' : '새로고침 — 기존 화면을 유지하면서 최신 정보를 받습니다')"
           aria-label="강제 새로고침">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
