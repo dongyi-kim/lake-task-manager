@@ -256,6 +256,7 @@ def test_status_distinguishes_transport_stall_from_login(monkeypatch):
 
     monkeypatch.setattr(m._client, "session_recheck_async", lambda: None)
     monkeypatch.setattr(m._client, "needs_login", lambda: False)
+    monkeypatch.setattr(m._client, "upstream_down", lambda: True)
     monkeypatch.setattr(m._client, "upstream_state", lambda: {
         "down": True, "reason": "provider timeout", "hasCache": True,
         "lastSyncAt": 123.0, "servedStaleAt": 124.0,

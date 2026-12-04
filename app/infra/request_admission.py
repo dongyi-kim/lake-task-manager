@@ -26,7 +26,9 @@ _UPLOAD = re.compile(r"(?:/api/ticket/[^/]+/attachment|/api/confluence/pages/[^/
 _CANCEL = re.compile(r"/api/tracking/runs/[^/]+/cancel/?$")
 _TRACKING_STATUS = re.compile(r"/api/tracking/runs/[^/]+/status/?$")
 _DIAGNOSTICS = re.compile(r"/api/app/diagnostics(?:/[A-Za-z0-9.-]+/download)?/?$")
-_LIGHTWEIGHT = {("GET", "/api/health/live"), ("POST", "/api/app/open"), ("POST", "/api/app/quit")}
+_LIGHTWEIGHT = {("GET", "/api/health/live"), ("POST", "/api/app/open"), ("POST", "/api/app/quit"),
+                ("POST", "/api/app/update-restart"), ("POST", "/api/login"),
+                ("GET", "/api/status"), ("GET", "/api/update"), ("GET", "/api/app/rev")}
 
 
 class RequestAdmissionMiddleware:
@@ -44,6 +46,7 @@ class RequestAdmissionMiddleware:
         self._write_queue = WorkQueue(min(2, capacity))
         self._control_queue = WorkQueue(control_capacity)
         self._auth_queue = WorkQueue(2)
+        self._refresh_queue = WorkQueue(1)
         self._interactive_queue = WorkQueue(1)
         self._upload_queue = WorkQueue(1)
         self.activity = activity if activity is not None else {}
@@ -73,7 +76,8 @@ class RequestAdmissionMiddleware:
         # must remain reachable even when both cancellation workers are stuck.
         if (method, path.rstrip("/")) in _LIGHTWEIGHT:
             return await self.app(scope, receive, send)
-        control = (method == "POST" and bool(_CANCEL.fullmatch(path))) or (
+        refresh = method == 'POST' and path.rstrip('/') == '/api/refresh'
+        control = refresh or (method == "POST" and bool(_CANCEL.fullmatch(path))) or (
             method == "GET" and (path.rstrip('/') == '/api/health'
                 or bool(_DIAGNOSTICS.fullmatch(path)) or bool(_TRACKING_STATUS.fullmatch(path))
                 or (path.rstrip('/') == '/api/tracking/runs' and
@@ -83,7 +87,7 @@ class RequestAdmissionMiddleware:
         interactive = method == 'GET' and bool(re.fullmatch(r'/api/ticket/[^/]+(?:/(?:editmeta|menu))?/?', path)) and (
             path.rstrip('/').endswith(('/editmeta', '/menu')) or
             parse_qs(scope.get('query_string', b'').decode('ascii', errors='ignore')).get('fresh') == ['1'])
-        queue = self._upload_queue if upload else self._auth_queue if auth else self._control_queue if control else (
+        queue = self._refresh_queue if refresh else self._upload_queue if upload else self._auth_queue if auth else self._control_queue if control else (
             self._interactive_queue if interactive else self._read_queue if method in {'GET', 'HEAD'} else self._write_queue)
         await queue.acquire()
         # Counting is observational; admission belongs to the queues above.
