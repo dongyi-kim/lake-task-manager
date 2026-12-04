@@ -41,10 +41,10 @@ def tracking_http1_server():
             path = urlsplit(self.path).path
             business = path.startswith("/api/test/slow-")
             fast = path in {'/api/login', '/api/status', '/api/app/quit', '/api/app/update-restart'}
-            kind = "management" if fast else "probe" if path == '/api/auth/probe' else "business" if business else "edit" if path == '/api/ticket/DL-1' else "stream" if path == "/api/mytasks/stream" else "bounded" if "/bound-" in path else (
+            kind = "management" if fast else "refresh" if path == '/api/refresh' else "probe" if path == '/api/auth/probe' else "business" if business else "edit" if path == '/api/ticket/DL-1' else "stream" if path == "/api/mytasks/stream" else "bounded" if "/bound-" in path else (
                 "cancel" if self.command == "POST" else "status" if path.endswith("/status") else "history")
             gate = business_gate if business else threading.Event()
-            if fast:
+            if fast or kind == 'refresh':
                 gate.set()
             body = json.dumps({"kind": kind, "ok": True}).encode()
             with condition:
@@ -204,5 +204,39 @@ def test_top_priority_actions_reach_http1_server_with_data_edit_and_probe_held(t
             assert len(received('management')) == 4
             assert len(received('business')) == 3
             assert all(not item['gate'].is_set() for kind in ['business', 'edit', 'probe'] for item in received(kind))
+        finally:
+            browser.close()
+
+
+def test_rendered_refresh_stream_bypasses_held_business_bodies(tracking_http1_server):
+    origin, received, _gate = tracking_http1_server
+    pw = pytest.importorskip('playwright.sync_api')
+    with pw.sync_playwright() as driver:
+        browser = launch_chromium(driver)
+        try:
+            page = browser.new_page()
+            page.goto(origin + '/control-pool-fixture')
+            page.evaluate("""async () => {
+              const {createApp}=await import('/vendor/vue.esm-browser.prod.js');
+              const {default:Refresh}=await import('/components/ui/FloatingRefresh.js');
+              window.api=(await import('/lib/api.js')).api;
+              document.body.innerHTML='<div id="app"></div>';
+              createApp({components:{Refresh},template:'<Refresh/>'}).mount('#app');
+              window.dataDone=0;window.streamDone=false;
+              window.addEventListener('data-refresh',e=>e.detail.waitUntil(
+                api.myTasksStream({},()=>{}).then(()=>window.streamDone=true)));
+              window.data=Array.from({length:6},(_,i)=>api.raw('/api/test/slow-read-'+i).then(()=>dataDone++));
+            }""")
+            received('business', 2)
+            button = page.get_by_role('button', name='강제 새로고침')
+            button.click()
+            received('probe', 1)[0]['gate'].set()
+            received('refresh', 1)
+            stream = received('stream', 1)[0]
+            assert page.evaluate('dataDone') == 0
+            stream['gate'].set()
+            page.wait_for_function('streamDone')
+            pw.expect(button).not_to_have_class('fab-refresh busy')
+            assert page.evaluate('dataDone') == 0
         finally:
             browser.close()

@@ -248,7 +248,8 @@ async function request(path, opts) {
  *  leaf resets it, while a filter change aborts immediately through the caller's signal. */
 async function streamNdjson(path, onEvent, signal) {
   const ctl = new AbortController();
-  let timedOut = false, timer = null, releaseNetwork, releasePayload;
+  let timedOut = false, timer = null, releaseNetwork, releasePayload, releasePriority;
+  const priority = !!refreshPending;
   const abortFromCaller = () => ctl.abort();
   if (signal) {
     if (signal.aborted) ctl.abort();
@@ -258,9 +259,13 @@ async function streamNdjson(path, onEvent, signal) {
     clearTimeout(timer);
     timer = setTimeout(() => { timedOut = true; ctl.abort(); }, REQUEST_TIMEOUT_MS);
   };
+  const acquireConnection = async () => {
+    if (!priority) releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
+    releasePayload = await payloadNetworkPool.acquire(ctl.signal, priority ? -1 : 0);
+  };
   try {
-    releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
-    releasePayload = await payloadNetworkPool.acquire(ctl.signal);
+    if (priority) releasePriority = await refreshReadPool.acquire(ctl.signal);
+    await acquireConnection();
     ctl.signal.throwIfAborted();
     arm();
     const generation = authRecovery.generation;
@@ -270,8 +275,7 @@ async function streamNdjson(path, onEvent, signal) {
       clearTimeout(timer); releasePayload?.(); releasePayload = null;
       releaseNetwork?.(); releaseNetwork = null;
       await fn();
-      releaseNetwork = await businessNetworkPool.acquire(ctl.signal);
-      releasePayload = await payloadNetworkPool.acquire(ctl.signal);
+      await acquireConnection();
       arm();
     });
     if (!response.ok) throw new Error("HTTP " + response.status);
@@ -320,6 +324,7 @@ async function streamNdjson(path, onEvent, signal) {
     if (timedOut) throw new Error("요청 시간이 초과되었습니다. 앱은 계속 실행 중이며 잠시 후 다시 시도할 수 있습니다.");
     throw error;
   } finally {
+    releasePriority?.();
     releasePayload?.();
     releaseNetwork?.();
     clearTimeout(timer);
