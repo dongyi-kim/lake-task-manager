@@ -5,10 +5,90 @@ import subprocess
 
 import pytest
 
-from support.paths import STATIC_ROOT
+from support.paths import STATIC_ROOT, REPO_ROOT
 
 
 SCENARIOS = {
+    "verified_login_supersedes_a_stuck_silent_probe_and_unblocks_refresh": r"""
+      let ready=false,probes=0;
+      globalThis.fetch=(path,options)=>{
+        if(path.includes('/auth/probe')){
+          probes++;
+          return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
+        }
+        return Promise.resolve(ready?json({ok:true}):rejected());
+      };
+      const pending=api.raw('/accepted');await until(()=>probes===1);
+      ready=true;window.dispatchEvent(new CustomEvent('auth-ok'));
+      assert.deepEqual(await pending,{ok:true});
+      await api.refresh();assert.equal(probes,1);
+    """,
+    "refresh_intent_waits_for_pending_auth_and_runs_once": r"""
+      const {default:Refresh}=await import(REFRESH);
+      let ready=false,probes=0,refreshes=0;
+      globalThis.fetch=async path=>{
+        if(path.includes('/auth/probe')){probes++;return json({ok:ready,pending:!ready});}
+        if(path==='/api/refresh')refreshes++;
+        return json({ok:true});
+      };
+      const button=Object.assign(Refresh.data(),Refresh.methods);
+      Refresh.mounted.call(button);
+      try{
+        const intent=button.go();await until(()=>probes===1);
+        await new Promise(r=>setImmediate(r));
+        assert.equal(button.busy,true);assert.equal(refreshes,0);
+        await button.go(); // another click joins the accepted refresh
+        ready=true;window.dispatchEvent(new CustomEvent('auth-ok'));
+        await intent;await until(()=>!button.busy);
+        assert.equal(refreshes,1);assert.equal(probes,1);
+      }finally{Refresh.unmounted.call(button);}
+    """,
+    "pending_reads_resume_after_manual_auth_without_another_click": r"""
+      let ready=false,probes=0,reads=0,finished=false;
+      globalThis.fetch=async path=>{
+        if(path.includes('/auth/probe')){probes++;return json({ok:false,pending:true});}
+        reads++;return ready?json({ok:true}):rejected();
+      };
+      const request=api.raw('/retained').then(value=>{finished=true;return value;});
+      await until(()=>probes===1);await new Promise(r=>setImmediate(r));
+      assert.equal(finished,false);assert.equal(reads,1);assert.equal(logins(),0);
+      ready=true;window.dispatchEvent(new CustomEvent('auth-ok'));
+      assert.deepEqual(await request,{ok:true});assert.equal(reads,2);assert.equal(probes,1);
+    """,
+    "auth_wait_does_not_consume_network_timeout_and_is_cancellable": r"""
+      let ready=false,probes=0;
+      globalThis.fetch=async path=>{
+        if(path.includes('/auth/probe')){probes++;return json({ok:false,needLogin:true});}
+        return ready?json({ok:true}):rejected();
+      };
+      const ctl=new AbortController();
+      const cancelled=api.raw('/cancel-wait',{signal:ctl.signal,timeoutMs:30}).catch(e=>e);
+      const retained=api.raw('/retained',{timeoutMs:30});
+      await until(()=>probes===1);await new Promise(r=>setTimeout(r,60));
+      ctl.abort();assert.equal((await cancelled).name,'AbortError');
+      ready=true;window.dispatchEvent(new CustomEvent('auth-ok'));
+      assert.deepEqual(await retained,{ok:true});assert.equal(logins(),1);
+    """,
+    "priority_controls_survive_held_data_writes_and_auth_waiting_controls": r"""
+      const data=deferred(),probe=deferred(),calls=[];const counts=new Map();
+      globalThis.fetch=async(path,options={})=>{
+        calls.push(path);counts.set(path,(counts.get(path)||0)+1);
+        if(path.startsWith('/api/auth/probe'))return probe.promise;
+        if(path.startsWith('/api/tracking/'))return counts.get(path)===1?rejected():json({ok:true});
+        if(path.startsWith('/held')){await data.promise;return json({ok:true});}
+        return json({ok:true,pending:true,action:path.includes('quit')?'quit':'restart'});
+      };
+      const work=[...Array.from({length:6},(_,i)=>api.raw('/held-read-'+i)),
+        ...Array.from({length:2},(_,i)=>api.raw('/held-write-'+i,{method:'POST',mutation:true})),
+        api.raw('/api/tracking/runs/a/status'),api.raw('/api/tracking/runs/b/status')];
+      try{
+        await until(()=>calls.some(p=>p.startsWith('/api/auth/probe')));
+        const management=Promise.all([api.login(),api.updateRestart(),api.raw('/api/app/quit',{method:'POST'})]);
+        await until(()=>calls.includes('/api/login')&&calls.includes('/api/app/update-restart')&&calls.includes('/api/app/quit'));
+        await management;
+        assert.equal(calls.filter(p=>p.startsWith('/api/auth/probe')).length,1);
+      }finally{data.resolve();probe.resolve(json({ok:true}));await Promise.allSettled(work);}
+    """,
     "tracking_status_and_history_recover_with_both_control_permits_held": r"""
       const expired=deferred(),probe=deferred(); const calls=new Map(); let probes=0;
       globalThis.fetch=async path=>{
@@ -47,47 +127,53 @@ SCENARIOS = {
       assert.equal(probes,1);assert.equal(logins(),0);
     """,
     "concurrent_and_late_401_share_one_silent_probe": r"""
-      const probe=deferred(), late=deferred(); let probes=0, reads=0;
+      const probe=deferred(), late=deferred(); let probes=0, reads=0, ready=false;
       globalThis.fetch=async path => {
         if(path.includes('/auth/probe')) {probes++; return probe.promise;}
         reads++;
         if(path==='/late' && reads===2) return late.promise;
-        return reads<=3 ? rejected() : json({key:path});
+        return ready ? json({key:path}) : rejected();
       };
       const first=api.raw('/first'), delayed=api.raw('/late'), third=api.raw('/third');
       await until(()=>probes===1); assert.equal(logins(),0);
-      probe.resolve(json({ok:true,recovered:true})); await Promise.all([first,third]);
+      ready=true;probe.resolve(json({ok:true,recovered:true})); await Promise.all([first,third]);
       late.resolve(rejected()); assert.deepEqual(await delayed,{key:'/late'});
       assert.equal(probes,1); assert.equal(reads,6); assert.equal(logins(),0);
       assert.equal(events.filter(e=>e==='auth-ok').length,1);
     """,
     "failed_silent_probe_prompts_once_without_recursion": r"""
-      const probe=deferred(); let probes=0;
+      const probe=deferred(); let probes=0,ready=false;
       globalThis.fetch=async path => {
         if(path.includes('/auth/probe')) {probes++; return probe.promise;}
-        return rejected();
+        return ready?json({ok:true}):rejected();
       };
       const attempts=Promise.allSettled([api.raw('/a'),api.raw('/b')]);
       await until(()=>probes===1); assert.equal(logins(),0);
       probe.resolve(json({ok:false,needLogin:true}));
+      await until(()=>logins()===1);
+      const third=api.raw('/c');
+      ready=true;window.dispatchEvent(new CustomEvent('auth-ok'));
       const results=await attempts;
-      assert.ok(results.every(r=>r.reason.status===401 && r.reason.needLogin));
-      await assert.rejects(api.raw('/c'),e=>e.needLogin);
+      assert.ok(results.every(r=>r.status==='fulfilled'));
+      await third;
       assert.equal(probes,1); assert.equal(logins(),1);
     """,
-    "safe_read_retries_at_most_once": r"""
+    "repeated_auth_loss_keeps_read_accepted_with_backoff": r"""
       let reads=0, probes=0;
+      const timeout=globalThis.setTimeout;
+      globalThis.setTimeout=(fn,ms,...args)=>timeout(fn,ms===1000?1:ms,...args);
       globalThis.fetch=async path => {
         if(path.includes('/auth/probe')) {probes++; return json({ok:true});}
-        reads++; return rejected();
+        reads++; return reads<4?rejected():json({ok:true});
       };
-      await assert.rejects(api.raw('/always-expired'),e=>e.status===401 && e.needLogin);
-      assert.equal(reads,2); assert.equal(probes,1); assert.equal(logins(),1);
+      assert.deepEqual(await api.raw('/repeated-expiry'),{ok:true});
+      assert.equal(reads,4); assert.equal(probes,3); assert.equal(logins(),0);
     """,
     "probe_auth_rejection_prompts_once_without_recursive_probes": r"""
-      const calls=[];
+      const calls=[],ctl=new AbortController();
       globalThis.fetch=async path => {calls.push(path);return rejected();};
-      await assert.rejects(api.raw('/a'),e=>e.needLogin);
+      const pending=api.raw('/a',{signal:ctl.signal}).catch(e=>e);
+      await until(()=>logins()===1);ctl.abort();assert.equal((await pending).name,'AbortError');
       assert.deepEqual(calls,['/a','/api/auth/probe?recover=1']);
       assert.equal(logins(),1);
     """,
@@ -106,19 +192,21 @@ SCENARIOS = {
       assert.equal(logins(),0);
     """,
     "unavailable_or_pending_probe_is_not_interactive_login": r"""
+      const ctl=new AbortController();let probes=0;
       globalThis.fetch=async path => path.includes('/auth/probe')
-        ? json({ok:false,pending:true,needLogin:false}) : rejected();
-      const error=await api.raw('/a').catch(e=>e);
-      assert.equal(error.status,401); assert.equal(error.needLogin,false);
-      assert.equal(error.authRecoveryPending,true); assert.equal(logins(),0);
-      assert.equal(taskLoadErrorKind(error),'other'); assert.equal(workloadErrorKind(error),'other');
+        ? (probes++,json({ok:false,pending:true,needLogin:false})) : rejected();
+      const pending=api.raw('/a',{signal:ctl.signal}).catch(e=>e);
+      await until(()=>probes===1);ctl.abort();assert.equal((await pending).name,'AbortError');
+      assert.equal(logins(),0);
     """,
     "probe_transport_failure_does_not_claim_login_required": r"""
+      const ctl=new AbortController();let probes=0;
       globalThis.fetch=async path => {
-        if(path.includes('/auth/probe')) throw new TypeError('offline');
+        if(path.includes('/auth/probe')) {probes++;throw new TypeError('offline');}
         return rejected();
       };
-      await assert.rejects(api.raw('/a'),e=>e.authRecoveryPending && !e.needLogin);
+      const pending=api.raw('/a',{signal:ctl.signal}).catch(e=>e);
+      await until(()=>probes===1);ctl.abort();assert.equal((await pending).name,'AbortError');
       assert.equal(logins(),0);
     """,
     "recovered_write_is_not_replayed_and_retains_receipt": r"""
@@ -203,6 +291,9 @@ SCENARIOS = {
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=SCENARIOS)
 def test_api_silent_auth_recovery(scenario):
     node = shutil.which("node")
+    bundled = REPO_ROOT.parent / '.venv/Lib/site-packages/playwright/driver/node.exe'
+    if not node and bundled.is_file():
+        node = str(bundled)
     if not node:
         pytest.skip("Node.js is required for frontend transport tests")
     script = r"""
@@ -225,9 +316,11 @@ def test_api_silent_auth_recovery(scenario):
       const {taskLoadErrorKind}=await import(TASK_MODEL);
       const {workloadErrorKind}=await import(WORKLOAD);
     """
+    script += SCENARIOS[scenario]
     for token, relative in [("API", "lib/api.js"), ("TASK_MODEL", "components/mytasks/taskModel.js"),
-                            ("WORKLOAD", "components/workload/recovery.js")]:
+                            ("WORKLOAD", "components/workload/recovery.js"),
+                            ("REFRESH", "components/ui/FloatingRefresh.js")]:
         script = script.replace(token, json.dumps((STATIC_ROOT / relative).as_uri()))
-    result = subprocess.run([node, "--input-type=module"], input=script + SCENARIOS[scenario],
+    result = subprocess.run([node, "--input-type=module"], input=script,
                             capture_output=True, text=True, encoding="utf-8", timeout=12)
     assert result.returncode == 0, result.stderr

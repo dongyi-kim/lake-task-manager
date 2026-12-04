@@ -11,10 +11,15 @@ export function waitForAuth(promise, signal) {
 }
 
 export function createAuthRecovery({ probe, loginRequired, recovered, now = Date.now }) {
-  let generation = 0, inFlight = null, latest = null, finishedAt = 0, notified = false;
+  let generation = 0, inFlight = null, latest = null, finishedAt = 0, notified = false, probeController = null;
+  const waiting = new Set();
   return {
     get generation() { return generation; },
-    authenticated() { generation++; latest = { ok: true }; notified = false; },
+    authenticated() {
+      generation++; latest = { ok: true }; notified = false;
+      probeController?.abort(); // A verified newer login supersedes the old probe and frees its connection.
+      for (const wake of waiting) wake();
+    },
     requireLogin() {
       if (notified) return;
       notified = true;
@@ -28,7 +33,8 @@ export function createAuthRecovery({ probe, loginRequired, recovered, now = Date
       }
       if (!inFlight) {
         const started = generation;
-        inFlight = Promise.resolve().then(probe).catch(error => ({ ok: false,
+        probeController = new AbortController();
+        inFlight = Promise.resolve().then(() => probe(probeController.signal)).catch(error => ({ ok: false,
           needLogin: !!error?.needLogin, mode: error?.needLogin ? "authenticating" : "degraded" }))
           .then(result => {
             // A visible login may finish while an older silent probe is still returning.
@@ -38,9 +44,27 @@ export function createAuthRecovery({ probe, loginRequired, recovered, now = Date
             if (latest.ok) { notified = false; recovered(); }
             else if (latest.needLogin) this.requireLogin();
             return latest;
-          }).finally(() => { inFlight = null; });
+          }).finally(() => { inFlight = null; probeController = null; });
       }
       return waitForAuth(inFlight, signal);
+    },
+    async wait(observedGeneration, signal) {
+      for (;;) {
+        const result = await this.recover(observedGeneration, signal);
+        if (result.ok) return result;
+        const seen = generation;
+        // Keep the original read/refresh accepted while a visible login or silent
+        // renewal is pending. Callers cancel only their own wait, never the probe.
+        let timer, wake;
+        try {
+          await waitForAuth(new Promise(resolve => {
+            wake = resolve; waiting.add(wake);
+            timer = setTimeout(resolve, Math.max(1, 5000 - (now() - finishedAt)));
+          }), signal);
+        } finally { clearTimeout(timer); waiting.delete(wake); }
+        if (generation !== seen && latest?.ok) return latest;
+        observedGeneration = generation;
+      }
     },
   };
 }

@@ -40,9 +40,12 @@ def tracking_http1_server():
         def api_response(self):
             path = urlsplit(self.path).path
             business = path.startswith("/api/test/slow-")
-            kind = "business" if business else "edit" if path == '/api/ticket/DL-1' else "stream" if path == "/api/mytasks/stream" else "bounded" if "/bound-" in path else (
+            fast = path in {'/api/login', '/api/status', '/api/app/quit', '/api/app/update-restart'}
+            kind = "management" if fast else "probe" if path == '/api/auth/probe' else "business" if business else "edit" if path == '/api/ticket/DL-1' else "stream" if path == "/api/mytasks/stream" else "bounded" if "/bound-" in path else (
                 "cancel" if self.command == "POST" else "status" if path.endswith("/status") else "history")
             gate = business_gate if business else threading.Event()
+            if fast:
+                gate.set()
             body = json.dumps({"kind": kind, "ok": True}).encode()
             with condition:
                 requests.append({"target": self.path, "kind": kind, "method": self.command,
@@ -106,9 +109,9 @@ def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tr
                 ...Array.from({length:2},(_,i)=>api.raw('/api/test/slow-write-'+i,{method:'POST',mutation:true}))
               ].map(request=>request.finally(()=>businessDone++));
             }""")
-            # Six reads and two writes are pending, but at most four response
-            # bodies may occupy business connections to this HTTP/1.1 origin.
-            assert len(received("business", 4)) == 4
+            # Reserve two connections for management and one payload slot for
+            # fresh editing/tracking while ordinary reads and writes are held.
+            assert len(received("business", 3)) == 3
             page.evaluate("""() => {
               window.editDone=false;
               window.editRequest=api.ticket('DL-1',true).then(()=>editDone=true);
@@ -130,14 +133,16 @@ def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tr
                 api.raw('/api/tracking/runs?view=status')
               ].map(request=>request.then(value=>controlDone.push(value.kind)));
             }""")
-            status, cancel = received("status", 1)[0], received("cancel", 1)[0]
+            status = received("status", 1)[0]
+            assert not received("cancel")
             assert not received("history")
             assert not received("stream"), 'NDJSON shares business network admission'
-            assert len(received("business")) == 4
-            assert status["version"] == cancel["version"] == "HTTP/1.1"
+            assert len(received("business")) == 3
+            assert status["version"] == "HTTP/1.1"
             status["gate"].set()
-            history = received("history", 1)[0]
+            cancel = received("cancel", 1)[0]
             cancel["gate"].set()
+            history = received("history", 1)[0]
             history["gate"].set()
             page.wait_for_function("controlDone.length===3")
             assert page.evaluate("businessDone") == 0
@@ -146,7 +151,7 @@ def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tr
             assert not received("stream")
 
             # Controls retain every request, including requests beyond the old
-            # eight-waiter cap, while only two response bodies run at a time.
+            # eight-waiter cap, while occupied payload connections stay bounded.
             page.evaluate("""() => {
               window.boundDone=[];
               window.boundRequests=Array.from({length:11},(_,i)=>
@@ -154,7 +159,7 @@ def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tr
                   ()=>boundDone.push({ok:true}),
                   error=>boundDone.push({code:error.code,executed:error.executed})));
             }""")
-            assert len(received("bounded", 2)) == 2
+            assert len(received("bounded", 1)) == 1
             assert page.evaluate("boundDone") == []
             for index in range(11):
                 assert len(received("bounded")) <= index + 2
@@ -162,12 +167,42 @@ def test_tracking_controls_bypass_six_reads_and_two_writes_but_remain_bounded(tr
             page.wait_for_function("boundDone.length===11")
             assert len(received("bounded")) == 11
             assert page.evaluate("boundDone.every(row=>row.ok)")
-            assert len(received("business")) == 4
+            assert len(received("business")) == 3
             assert page.evaluate("businessDone") == 0
             business_gate.set()
             page.wait_for_function("businessDone===8")
             business_requests = received("business", 8)
             assert sum(item["method"] == "GET" for item in business_requests) == 6
             assert sum(item["method"] == "POST" for item in business_requests) == 2
+        finally:
+            browser.close()
+
+
+def test_top_priority_actions_reach_http1_server_with_data_edit_and_probe_held(tracking_http1_server):
+    origin, received, _gate = tracking_http1_server
+    pw = pytest.importorskip("playwright.sync_api")
+    with pw.sync_playwright() as driver:
+        browser = launch_chromium(driver)
+        try:
+            page = browser.new_page()
+            page.goto(origin + '/control-pool-fixture')
+            page.evaluate("""async () => {
+              window.api=(await import('/lib/api.js')).api;
+              window.held=[...Array.from({length:6},(_,i)=>api.raw('/api/test/slow-read-'+i)),
+                ...Array.from({length:2},(_,i)=>api.raw('/api/test/slow-write-'+i,{method:'POST',mutation:true})),
+                api.ticket('DL-1',true),api.authProbe()];
+            }""")
+            received('business', 3)
+            received('edit', 1)
+            received('probe', 1)
+            page.evaluate("""() => {
+              window.managementDone=false;
+              window.management=Promise.all([api.login(),api.updateRestart(),
+                api.raw('/api/app/quit',{method:'POST'}),api.raw('/api/status')]).then(()=>managementDone=true);
+            }""")
+            page.wait_for_function('managementDone', timeout=3000)
+            assert len(received('management')) == 4
+            assert len(received('business')) == 3
+            assert all(not item['gate'].is_set() for kind in ['business', 'edit', 'probe'] for item in received(kind))
         finally:
             browser.close()

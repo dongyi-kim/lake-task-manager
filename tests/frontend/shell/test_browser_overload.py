@@ -11,6 +11,17 @@ from support.paths import REPO_ROOT
 STATIC_ROOT = REPO_ROOT / "app/static"
 
 SCENARIOS = {
+    "priority_retains_fifo_within_each_group_and_cancels_only_its_waiter": r"""
+      const pool=new RequestPool(1),owner=await pool.acquire(),order=[];
+      const ctl=new AbortController();
+      const take=(name,priority,signal)=>pool.acquire(signal,priority).then(release=>{order.push(name);release();});
+      const normal=take('normal',0),first=take('first',-1),cancelled=take('cancelled',-1,ctl.signal).catch(e=>e);
+      const second=take('second',-1),last=take('last',0);
+      ctl.abort();owner();
+      assert.equal((await cancelled).name,'AbortError');
+      await Promise.all([normal,first,second,last]);
+      assert.deepEqual(order,['first','second','normal','last']);assert.equal(pool.active,0);
+    """,
     "read_flood_and_cancellation": r"""
       const pool = new RequestPool();
       const gates = Array.from({length: 70}, deferred);
