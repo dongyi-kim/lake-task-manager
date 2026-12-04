@@ -1408,6 +1408,9 @@ def _run_tray(s):
         run_tray_job("autostart", update)
 
     def restart(icon):
+        from app.launcher.lifecycle import request_lifecycle
+        if request_lifecycle("restart"):
+            return  # Parent launches outside our job and reclaims the entire old tree.
         # 업데이트 후 재기동 — run.bat 을 새 콘솔로 (2초 뒤 시작해 현재 인스턴스가 포트를 놓게 함).
         # run.bat 이 **최신 릴리즈 태그 확인 → 소스 교체** + venv/deps + 앱 재기동을 한다.
         # (예전엔 git pull 이었다. 지금은 git 없는 유저도 같은 경로로 업데이트된다.)
@@ -1461,6 +1464,9 @@ def _run_tray(s):
         run_tray_job("health", lambda: show_health_status(health_snapshot()))
 
     def on_quit(icon, item):
+        from app.launcher.lifecycle import request_lifecycle
+        if request_lifecycle("quit"):
+            return  # Keep the worker alive until its owner consumes the request.
         window_stop.set()
         try:
             server.should_exit = True

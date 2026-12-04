@@ -49,7 +49,8 @@ def test_crash_retry_cap_preserves_command_and_uses_fresh_identity(tmp_path):
     assert result == 1 and len(created) == 4
     assert all(row[0].closed == [False] for row in created)
     assert all(row[1:3] == (argv, str(tmp_path)) for row in created)
-    assert all({key: value for key, value in row[3].items() if key != supervisor.WORKER_ENV} == env
+    assert all({key: value for key, value in row[3].items()
+                if key not in (supervisor.WORKER_ENV, supervisor.LIFECYCLE_ENV)} == env
                for row in created)
     assert len({row[3][supervisor.WORKER_ENV] for row in created}) == 4
     assert supervisor.WORKER_ENV not in env

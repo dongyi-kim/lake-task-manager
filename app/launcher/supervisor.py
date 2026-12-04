@@ -11,6 +11,8 @@ import subprocess
 import time
 import urllib.request
 
+from app.launcher.lifecycle import LIFECYCLE_ENV, LifecycleControl, launch_restart
+
 
 WORKER_ENV = "LAKE_SUPERVISED_WORKER"
 
@@ -169,11 +171,14 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
                    startup_grace=180, interval=5, misses_allowed=3, restart_limit=3,
                    restart_window=600, report=print, record=lambda *args, **kwargs: None,
                    persistent_recovery=False, recovery_control=None, cooldown_initial=30, cooldown_max=300,
-                   unresponsive_grace=120, busy_unresponsive_grace=1870, restart_unresponsive=False):
+                   unresponsive_grace=120, busy_unresponsive_grace=1870, restart_unresponsive=False,
+                   restart_launcher=launch_restart):
     """Return 0 on intentional quit, preserving finite recovery unless opted in.
 
     Each replacement gets identical executable/arguments/cwd/environment except for
-    a fresh identity nonce. No updater, configuration changes or request replay occurs.
+    a fresh identity nonce and private lifecycle channel. Automatic recovery never
+    runs an updater or replays requests; explicit restart launches the updater from
+    this parent before reclaiming the old worker job.
     Production keeps the parent alive after repeated faults, with capped backoff and
     independent Retry/Quit controls. Injected callers retain the finite retry policy.
     An alive but degraded desktop never loses its server/work just because a
@@ -208,11 +213,13 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
     def quitting():
         return recovery_control is not None and recovery_control.quit_requested.is_set()
 
-    def wait_for(delay, *, allow_retry=False):
+    def wait_for(delay, *, allow_retry=False, lifecycle=None):
         deadline = clock() + delay
         while True:
             if quitting():
                 return "quit"
+            if lifecycle is not None and lifecycle.pending():
+                return "lifecycle"
             if allow_retry and recovery_control is not None and recovery_control.retry_requested.is_set():
                 recovery_control.retry_requested.clear()
                 return "retry"
@@ -221,7 +228,7 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
                 return "elapsed"
             # No uninterruptible five-minute sleep: Quit also works during startup
             # monitoring and after a native Retry callback has queued a new attempt.
-            sleep(min(.25, remaining) if recovery_control is not None else remaining)
+            sleep(min(.25, remaining) if recovery_control is not None or lifecycle is not None else remaining)
 
     def cooldown(reason):
         nonlocal cooldown_delay, ready_notified
@@ -240,11 +247,13 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
     try:
         while not quitting():
             instance = secrets.token_hex(16)
-            child_env = {**env, WORKER_ENV: instance}
+            lifecycle = LifecycleControl(instance)
+            child_env = {**env, WORKER_ENV: instance, LIFECYCLE_ENV: str(lifecycle.path)}
             try:
                 worker = worker_factory(list(argv), cwd, child_env)
                 emit("worker_spawned", workerPid=worker.pid)
             except Exception as exc:
+                lifecycle.close()
                 emit("worker_spawn_failed", errorType=type(exc).__name__)
                 if persistent_recovery:
                     if not cooldown("worker could not start"):
@@ -259,6 +268,21 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
             code = None
             try:
                 while True:
+                    # Read before poll: even an exit-0 race must reclaim the old
+                    # tree rather than detach Chromium/driver children as updates.
+                    operation = lifecycle.consume()
+                    if operation == "restart":
+                        try:
+                            restart_launcher()
+                        except Exception as exc:
+                            emit("worker_restart_launch_failed", workerPid=worker.pid,
+                                 errorType=type(exc).__name__)
+                            notify_failure("Lake Task Manager restart launcher failed; app kept running.")
+                            operation = None
+                    if operation is not None:
+                        intentional_stop = True
+                        emit("worker_stop_requested", workerPid=worker.pid, operation=operation)
+                        return 0
                     if quitting():
                         intentional_stop = True
                         emit("worker_stop_requested", workerPid=worker.pid)
@@ -300,12 +324,19 @@ def run_supervisor(argv, *, cwd, env, base_url, on_ready=None, on_failure=None, 
                         if restart_unresponsive and misses >= misses_allowed and clock() - unresponsive_since >= grace:
                             reason = "worker stopped responding"
                             break
-                    wait_for(interval)
+                    wait_for(interval, lifecycle=lifecycle)
             finally:
                 if not clean_exit and not intentional_stop:
                     emit("worker_recovery", workerPid=worker.pid, reason=reason, misses=misses,
                            exitCode=code, uptimeSeconds=round(clock() - started, 2))
-                worker.close(clean_exit=clean_exit)
+                try:
+                    worker.close(clean_exit=clean_exit)
+                    if intentional_stop:
+                        # Confirm ownership cleanup before recording the intentional
+                        # stop; do not invent an exit-0 result for a terminated job.
+                        emit("worker_stopped", workerPid=worker.pid)
+                finally:
+                    lifecycle.close()
             now = clock()
             while restarts and now - restarts[0] >= restart_window:
                 restarts.popleft()
