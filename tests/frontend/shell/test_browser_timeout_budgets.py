@@ -37,14 +37,14 @@ SCENARIOS = {
       };
       const active = Array.from({length: 6}, (_, index) => api.raw('/held/' + index));
       await turn();
-      assert.equal(fetched.length, 3);
-      assert.equal(timers.length, 3, 'only dispatched reads have a network deadline');
+      assert.equal(fetched.length, 2, 'ordinary reads leave payload and management capacity available');
+      assert.equal(timers.length, 2, 'only dispatched reads have a network deadline');
       const caller = new AbortController();
       const queued = api.raw('/queued', {signal: caller.signal, timeoutMs: 1});
       const cancelled = assert.rejects(queued, error => error.name === 'AbortError'
         && !error.uncertain);
       await turn();
-      assert.equal(timers.length, 3, 'queue admission does not start the caller network budget');
+      assert.equal(timers.length, 2, 'queue admission does not start the caller network budget');
       caller.abort(); await cancelled;
       assert(!fetched.includes('/queued'));
 
