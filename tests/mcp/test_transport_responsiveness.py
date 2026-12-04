@@ -327,6 +327,12 @@ def test_actual_socket_disconnect_cancels_queued_sdk_write_and_same_id_writes_on
                 assert sum(method == "post" and path == "/rest/api/2/issue"
                            for method, path, _ in env.calls) == 1
                 await until(lambda: env.runtime._write_lane.quiescent)
+                # The write lease is released before the SDK finishes its response
+                # task. Observe that separate cleanup instead of racing its final yield.
+                async def drained():
+                    while await session_tasks(env.runtime):
+                        await asyncio.sleep(.005)
+                await asyncio.wait_for(drained(), 3)
                 assert await session_tasks(env.runtime) == 0
     asyncio.run(scenario())
 
