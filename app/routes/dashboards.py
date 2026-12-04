@@ -8,6 +8,8 @@ FastAPI application import.
 from collections.abc import Callable
 from typing import Any
 
+import anyio
+
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
@@ -138,12 +140,17 @@ def build_dashboard_router(
         require_manager()
         return JSONResponse(client.activity(user))
 
-    @router.post("/api/refresh")
     def api_refresh():
         # Retain display payloads and labels; only freshness/query authority is invalidated.
         cache.invalidate()
         client.advance_jql_generation()
         reload_people()
         return {"status": "refreshed"}
+
+    refresh_limiter = anyio.CapacityLimiter(1)
+
+    @router.post("/api/refresh")
+    async def api_refresh_route():
+        return await anyio.to_thread.run_sync(api_refresh, limiter=refresh_limiter)
 
     return router

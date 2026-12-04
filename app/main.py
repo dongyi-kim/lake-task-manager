@@ -16,6 +16,9 @@ JIRA_ENV=mock 이면 Jira 없이 결정적 데이터로 전체가 구동된다.
 import os
 import sys
 import threading
+from functools import partial
+
+import anyio
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -227,20 +230,28 @@ if _settings.jira_env == "prod":
     _start_auth_keepalive()
 
 
-@app.get("/api/update")
 def api_update():
     """배포 repo 의 업데이트 가능 여부. {available, behind, current, ok, checkedAt}. 즉답(캐시)."""
     return _updater.get()
 
 
-@app.post("/api/app/update-restart")
+@app.get("/api/update")
+async def api_update_route():
+    return api_update()
+
+
 def api_app_update_restart():
     """UI '업데이트' → 트레이의 '업데이트 후 재시작'을 실행(git pull + 재기동). 트레이 모드에서만."""
     return request_restart()
 
 
+@app.post("/api/app/update-restart")
+async def api_app_update_restart_route():
+    return api_app_update_restart()
+
+
 @app.get("/api/app/rev")
-def api_app_rev():
+async def api_app_rev():
     """실행 중인 이 인스턴스의 코드 커밋(짧은 해시). 새 run.bat 이 '떠 있는 게 최신인가' 판정에 쓴다."""
     return {"rev": _BUILD_REV}
 
@@ -935,7 +946,8 @@ def health():
             "devTools": sorted(_settings.dev_tools)}
 
 
-_ONLINE_CACHE = {"at": 0.0, "ok": False}
+_ONLINE_CACHE = {"at": 0.0, "ok": True, "refreshing": False}
+_ONLINE_LOCK = threading.Lock()
 
 
 def _probe_online(timeout=1.2):
@@ -948,22 +960,28 @@ def _probe_online(timeout=1.2):
     import socket
     import time as _t
     from urllib.parse import urlparse
-    if _t.time() - _ONLINE_CACHE["at"] < 5:
-        return _ONLINE_CACHE["ok"]
-    u = urlparse(_settings.jira_base or "")
-    host, port = u.hostname, (u.port or (443 if u.scheme == "https" else 80))
-    ok = False
-    if host:
+    # DNS and TCP may stall even with a socket timeout. Status returns its last
+    # snapshot; one daemon probe updates it without occupying a request worker.
+    def check():
+        ok = False
         try:
-            with socket.create_connection((host, port), timeout):
-                ok = True
+            u = urlparse(_settings.jira_base or "")
+            host, port = u.hostname, (u.port or (443 if u.scheme == "https" else 80))
+            if host:
+                with socket.create_connection((host, port), timeout):
+                    ok = True
         except Exception:
-            ok = False
-    _ONLINE_CACHE.update(at=_t.time(), ok=ok)
-    return ok
+            pass
+        finally:
+            with _ONLINE_LOCK:
+                _ONLINE_CACHE.update(at=_t.monotonic(), ok=ok, refreshing=False)
+    with _ONLINE_LOCK:
+        if not _ONLINE_CACHE["refreshing"] and _t.monotonic() - _ONLINE_CACHE["at"] >= 5:
+            _ONLINE_CACHE["refreshing"] = True
+            threading.Thread(target=check, name="network-status", daemon=True).start()
+        return _ONLINE_CACHE["ok"]
 
 
-@app.get("/api/status")
 def api_status():
     """화면 상단 알림용 경량 상태 — **Jira 를 타지 않는다**(그래야 자주 물어도 된다).
     오프라인/인증 중인지, 지금 보고 있는 데이터가 언제 기준인지."""
@@ -972,6 +990,13 @@ def api_status():
     # 이게 있어야 런처 창·다른 인스턴스로 로그인한 경우에도 화면이 스스로 살아난다.
     _client.session_recheck_async()
     st = _client.upstream_state()
+    st["workspaceRevision"] = _local_mcp.workspace_config.revision()
+    st["ticketRevision"] = _client._jql_policy.ticket_revision()
+    return JSONResponse(_status_flags(st))
+
+
+def _status_flags(st):
+    """Memory-only auth flags must not wait for cache/configuration metadata."""
     st["env"] = _settings.jira_env
     need_login = _client.needs_login()
     down = bool(st["down"])
@@ -991,12 +1016,58 @@ def api_status():
             st["mode"] = "degraded"       # 망은 닿지만 Jira/Playwright 응답이 멎음
     st["needLogin"] = need_login
     st["loginAttempt"] = _login_requests.status("jira")
-    st["workspaceRevision"] = _local_mcp.workspace_config.revision()
-    st["ticketRevision"] = _client._jql_policy.ticket_revision()
-    return JSONResponse(st)
+    return st
+
+
+_STATUS_SNAPSHOT = {"value": None, "at": 0.0, "running": False}
+_STATUS_LOCK = threading.Lock()
+
+
+@app.get("/api/status")
+async def api_status_route():
+    import json
+    import time
+    snapshot = _STATUS_SNAPSHOT
+
+    def refresh_snapshot():
+        try:
+            response = api_status()
+            value = json.loads(response.body) if isinstance(response, JSONResponse) else response
+            with _STATUS_LOCK:
+                snapshot.update(value=value, at=time.monotonic())
+        except Exception:
+            # A locked/unavailable metadata store must not take auth/lifecycle
+            # controls down or create an unbounded replacement thread stream.
+            with _STATUS_LOCK:
+                snapshot["at"] = time.monotonic()
+        finally:
+            with _STATUS_LOCK:
+                snapshot["running"] = False
+
+    with _STATUS_LOCK:
+        if not snapshot["running"] and time.monotonic() - snapshot["at"] >= 1:
+            snapshot["running"] = True
+            threading.Thread(target=refresh_snapshot, name="status-metadata", daemon=True).start()
+    # Usually metadata completes immediately. On cold/locked storage, return the
+    # prior snapshot after a small async budget, keeping the event loop available.
+    with anyio.move_on_after(.05):
+        while snapshot["value"] is None and snapshot["running"]:
+            await anyio.sleep(.001)
+    with _STATUS_LOCK:
+        st = dict(snapshot["value"] or {})
+    st["down"] = _client.upstream_down()
+    st["reason"] = getattr(_client, "_upstream_reason", "")
+    return JSONResponse(_status_flags(st))
+
+
+_AUTH_PROBE_LIMITER = anyio.CapacityLimiter(2)
 
 
 @app.post("/api/auth/probe")
+async def api_auth_probe_route(recover: bool = False, request: Request = None):
+    return await anyio.to_thread.run_sync(partial(api_auth_probe, recover, request), limiter=_AUTH_PROBE_LIMITER)
+
+
 def api_auth_probe(recover: bool = False, request: Request = None):
     """사용자가 유휴 상태에서 돌아왔을 때 실행하는 비차단형 프론트 백그라운드 확인.
 
@@ -1119,10 +1190,14 @@ def complete_login_request(service, succeeded, attempt_id=None):
     _login_requests.complete(service, succeeded, attempt_id)
 
 
-@app.post("/api/login")
 def api_login():
     """Start or join the existing Jira login flow without waiting for human input."""
     return request_service_login("jira")
+
+
+@app.post("/api/login")
+async def api_login_route():
+    return api_login()
 
 
 def _may_edit(key: str) -> bool:
