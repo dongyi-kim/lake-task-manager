@@ -47,8 +47,11 @@ class LifecycleControl:
         self.path = Path(self._temporary.name) / "intent"
 
     def pending(self):
+        return self.path.exists()
+
+    def _read(self, path):
         try:
-            with self.path.open(encoding="utf-8") as source:
+            with path.open(encoding="utf-8") as source:
                 payload = json.loads(source.read(257))
             if (isinstance(payload, dict) and payload.get("instance") == self.instance
                     and payload.get("operation") in ("quit", "restart")):
@@ -58,9 +61,15 @@ class LifecycleControl:
         return None
 
     def consume(self):
-        operation = self.pending()
-        self.path.unlink(missing_ok=True)
-        return operation
+        claimed = self.path.with_name("claimed")
+        try:
+            os.replace(self.path, claimed)
+        except OSError:
+            return None  # A publication after this observation belongs to the next poll.
+        try:
+            return self._read(claimed)
+        finally:
+            claimed.unlink(missing_ok=True)
 
     def close(self):
         self._temporary.cleanup()

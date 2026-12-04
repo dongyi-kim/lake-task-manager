@@ -66,6 +66,39 @@ def test_restart_launch_failure_keeps_the_live_worker(tmp_path):
     assert state["probes"] == 1
 
 
+def test_intent_published_after_an_empty_read_is_not_deleted(monkeypatch):
+    from app.launcher import lifecycle
+    control = lifecycle.LifecycleControl('generation')
+    env = {'LAKE_LIFECYCLE_PATH': str(control.path), 'LAKE_SUPERVISED_WORKER': 'generation'}
+    original_open, original_replace = Path.open, os.replace
+    published = []
+    def publish():
+        if not published:
+            published.append(True)
+            assert lifecycle.request_lifecycle('quit', env=env)
+    def raced_open(path, *args, **kwargs):
+        try:
+            return original_open(path, *args, **kwargs)
+        except FileNotFoundError:
+            if path == control.path:
+                publish()
+            raise
+    def raced_replace(source, target):
+        try:
+            return original_replace(source, target)
+        except FileNotFoundError:
+            if Path(source) == control.path:
+                publish()
+            raise
+    monkeypatch.setattr(Path, 'open', raced_open)
+    monkeypatch.setattr(os, 'replace', raced_replace)
+    try:
+        assert control.consume() is None
+        assert published and control.consume() == 'quit'
+    finally:
+        control.close()
+
+
 @pytest.mark.parametrize("operation", ["quit", "restart"])
 def test_explicit_stop_reaps_owned_descendant_but_preserves_outside_canary(operation, tmp_path):
     from app.launcher.lifecycle import request_lifecycle
