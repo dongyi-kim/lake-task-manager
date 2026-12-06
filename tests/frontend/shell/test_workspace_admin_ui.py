@@ -229,7 +229,7 @@ def test_local_navigation_and_settings_do_not_wait_for_jira_identity(admin_ui):
         comments: Ticket.methods.canEdit.call({}, {id:'other-author', mine:false}),
       };
     }""")
-    assert routes == {"tabs": ["ai", "wbs", "vit", "workload", "mytasks"],
+    assert routes == {"tabs": ["ai", "wbs", "vit", "workload", "mytasks", "confluence"],
                       "wbs": "WbsView", "tools": "DevToolsView", "comments": True}
     expect(page.locator('#local-home a[href="#/wbs"]')).to_be_visible()
     expect(page.locator('#local-home a[href="#/workload"]')).to_be_visible()
