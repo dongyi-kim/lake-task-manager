@@ -30,6 +30,7 @@ from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 from app.infra.work_queue import request_cancelled
+from .comment_read import unsupported_comment_detail
 
 # 같은 [auth] 메시지를 초당 여러 번 찍지 않게 — prod 는 상류가 단일 큐라 같은 401 이 연달아 온다.
 _auth_seen = {}
@@ -722,6 +723,8 @@ class SsoSessionProvider(AuthProvider):
                 url, params=params or {}, timeout=self.REQUEST_TIMEOUT_MS)) as resp:
             if resp.status in (401, 403):
                 await self._raise_read_access_error(resp, path, url, quiet=quiet)
+            if not as_text and unsupported_comment_detail(url, resp.status):
+                raise UpstreamError(resp.status, path, await self._response_text(resp))
             if resp.status == 429 or resp.status >= 500:
                 raise UpstreamUnavailable(f"HTTP {resp.status} on {path} — Jira 서버 응답 오류")
             return await response_body.read_text(resp) if as_text else await response_body.read_json(resp)

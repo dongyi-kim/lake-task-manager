@@ -35,13 +35,16 @@ def test_large_thread_pages_without_bulk_collection_or_oversized_render(updates_
             'nextStartAt': start + 5, 'complete': False, 'fetchedAt': None})
 
     page.route('**/api/issue/DL-1/comments/page?*', comments_page)
+    page.route('**/api/issue/DL-1/comments/*?version=*', lambda route: route.fulfill(json={
+        'id': urlsplit(route.request.url).path.rsplit('/', 1)[1], 'html': '<p>댓글 전체 본문</p>'}))
     page.get_by_role('button', name='티켓 열기', exact=True).click()
     expect(page.get_by_role('link', name='Jira에서 설명 보기 · 수정')).to_be_visible()
     expect(page.locator('.tkt-comments .tkt-cmt')).to_have_count(20)
     assert page.locator('.tkt-desc').evaluate_all('(nodes)=>nodes.reduce((n,x)=>n+x.textContent.length,0)') < 10000
     page.get_by_role('button', name='다음 댓글 페이지', exact=True).click()
     expect(page.get_by_text('이전 댓글 21', exact=True)).to_be_visible()
-    expect(page.get_by_role('link', name='Jira에서 댓글 보기 · 수정')).to_be_visible()
+    expect(page.get_by_text('댓글 전체 본문', exact=True)).to_be_visible()
+    expect(page.get_by_role('link', name='Jira에서 댓글 보기 · 수정')).to_have_count(0)
     expect(page.get_by_text('현재 댓글 1', exact=True)).to_have_count(0)
     expect(page.locator('.tkt-comments .tkt-cmt')).to_have_count(5)
     page.get_by_role('button', name='다음 댓글 페이지', exact=True).click()

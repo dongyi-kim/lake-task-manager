@@ -123,6 +123,13 @@ def build_resource_router(*, get_client, cache, settings) -> APIRouter:
         result = get_client().issue_comments_page(key, start_at=startAt, max_results=maxResults)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    @router.get("/api/issue/{key}/comments/{cid}")
+    def api_issue_comment(key: str, cid: str):
+        row = get_client().issue_comment(key, cid)
+        if row is None:
+            return JSONResponse({'error': '댓글을 찾을 수 없습니다.'}, status_code=404)
+        return JSONResponse(row, headers={'Cache-Control': 'no-store'})
+
     @router.get("/api/recent")
     def api_recent(limit: int = 20, kind: str = ""):
         return JSONResponse(cache.recent_items(max(1, min(limit, 100)), kind or None))

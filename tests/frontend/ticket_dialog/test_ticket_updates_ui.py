@@ -69,8 +69,11 @@ def updates_dialog(static_server):
                     state["held"].append(route)
                 else:
                     rows = state["full_comments"] if state["full_comments"] is not None else state["comments"]
+                    complete = not any(row.get('bodyTooLarge') for row in rows)
                     route.fulfill(json={"comments": rows, "total": len(rows), "returned": len(rows),
-                        "complete": True, "hasMore": False, "fetchedAt": state["now"] / 1000},
+                        "complete": complete, "hasMore": not complete,
+                        "incompleteReason": None if complete else 'comment_too_large',
+                        "fetchedAt": state["now"] / 1000 if complete else None},
                         headers={"X-LTM-Comments-Fetched-At": str(state["now"] / 1000)})
             elif path == "/api/issue/DL-1/comments":
                 if state["hold_revalidate_comments"] and "revalidate=1" in route.request.url and "freshAfter=" not in route.request.url:
@@ -109,6 +112,7 @@ def updates_dialog(static_server):
                 route.fulfill(json=[])
 
         page.route("**/api/**", route_api)
+        page.expose_function('pendingCommentResponses', lambda: len(state['held']))
         page.route("**/fonts.css", lambda route: route.fulfill(body="", content_type="text/css"))
         page.route(static_server + "/", lambda route: route.fulfill(content_type="text/html", body="""
           <!doctype html><html data-theme="light"><head><meta charset="utf-8">
@@ -257,6 +261,7 @@ def test_late_comments_refresh_cannot_overwrite_same_ticket_mutation(updates_dia
     state["hold_fresh_comments"] = True
     _open(page)
     page.wait_for_function("() => !!window.harness.$refs.ticket._updateCommentsPending")
+    page.wait_for_function('async()=>await pendingCommentResponses()===1')
     expect(page.get_by_text("수정된 기존 댓글", exact=True)).to_be_visible()
     # A real mutation wrapper evicts both initial/full comment cache entries before its caller
     # reloads this same dialog. The superseded request can still resolve to its old caller.
@@ -301,6 +306,7 @@ def test_older_edited_comment_outside_first_twenty_is_shown_before_read_ack(upda
     _open(page)
     expect(page.locator(".tkt-comments .tkt-cmt")).to_have_count(20)
     page.wait_for_function("() => !!window.harness.$refs.ticket._updateCommentsPending")
+    page.wait_for_function('async()=>await pendingCommentResponses()===1')
     assert state["acks"] == []
     assert state["complete_calls"] == 1
     route = state["held"].pop()
@@ -332,6 +338,7 @@ def test_successful_source_refresh_that_reveals_paging_continues_without_another
     state["hold_fresh_comments"] = True
     _open(page)
     page.wait_for_function("() => !!window.harness.$refs.ticket._updateCommentsPending")
+    page.wait_for_function('async()=>await pendingCommentResponses()===1')
     state["comments_complete"] = False
     state["full_comments"] = state["comments"] + [{"id": "extra", "date": state["iso"](state["latest"]),
         "author": "추가작성자", "html": "<p>추가 페이지의 댓글</p>"}]

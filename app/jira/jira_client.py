@@ -2634,12 +2634,12 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
                      + "?focusedCommentId=" + quote(row["id"], safe="") + "#comment-" + quote(row["id"], safe=""))
                 if row.get("bodyTooLarge") else row for row in rows]
 
-    def _project_comment_row(self, comment, *, proxy_media=True):
+    def _project_comment_row(self, comment, *, proxy_media=True, allow_large=False):
         """Normalize one provider comment for both cached UI and evidence snapshots."""
         c = comment if isinstance(comment, dict) else {}
         # Check source before any HTML/wiki parsing, media rewriting or string copies.
         # Evidence snapshots retain their separate raw, bounded pagination contract.
-        if proxy_media and encoded_size(c) > self.UI_COMMENT_MAX_ROW_BYTES:
+        if proxy_media and not allow_large and encoded_size(c) > self.UI_COMMENT_MAX_ROW_BYTES:
             return self._oversized_comment(c)
         rb = c.get("renderedBody")
         body = c.get("body") or ""
@@ -2670,7 +2670,26 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
             "authorId": (c.get("author") or {}).get("name"),
             "html": html,
         }
-        return self._oversized_comment(c) if proxy_media and encoded_size(row) > self.UI_COMMENT_MAX_ROW_BYTES else row
+        return self._oversized_comment(c) if proxy_media and not allow_large and encoded_size(row) > self.UI_COMMENT_MAX_ROW_BYTES else row
+
+    def issue_comment(self, key, comment_id):
+        """Complete rich body for an individually displayed comment, irrespective of list budgets."""
+        from app.jira.comment_detail import read_raw_comment
+        started, fence = time.time(), self.cache.fence()
+        raw = read_raw_comment(self, key, comment_id)
+        if raw is None:
+            return None
+        row = self._project_comment_row(raw, allow_large=True)
+        unchanged = fence == self.cache.fence()
+        policy = current_read_policy()
+        note_read({'kind': 'comments', 'fetchedAt': started,
+                   'freshUntil': started + self.s.cache_ttl_seconds,
+                   'displayUntil': started + self.cache.display_ttl(f'comments:{self.env}:{key}'),
+                   'state': 'fresh', 'invalidated': not unchanged, 'upstreamValidated': unchanged,
+                   'compliant': unchanged and (policy.mode == CacheMode.LIVE or not policy.explicit
+                       or time.time() - started <= policy.max_age_seconds)})
+        return {**row, 'complete': unchanged, 'partial': not unchanged,
+                'fetchedAt': started if unchanged else None}
 
     def _issue_comments(self, key, limit=5, *, fresh_after=None):
         """코멘트 — `comments:{env}:{key}` 로 티켓 단위 캐시(항상 CACHE_COMMENTS 건 보관)."""
@@ -3547,14 +3566,10 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
 
     def toggle_comment_checkbox(self, key, comment_id, index, checked, cbid=None):
         """코멘트의 대상 체크박스를 토글하고 저장한다(본문과 같은 원리 — id 우선 + index 폴백).
-        ★ 단일 코멘트 GET 은 일부 서버(fake 포함)에서 405 → **리스트에서 id 로** 최신 원문을 찾는다."""
-        data = self.provider.get_json(f"/rest/api/2/issue/{key}/comment",
-                                      params={"maxResults": 1000, "orderBy": "-created"}) or {}
-        body = ""
-        for c in data.get("comments", []):
-            if str(c.get("id")) == str(comment_id):
-                body = c.get("body") or ""
-                break
+        대상 댓글의 최신 원문만 조회한다."""
+        from app.jira.comment_detail import read_raw_comment
+        comment = read_raw_comment(self, key, comment_id)
+        body = (comment or {}).get("body") or ""
         new_body = _set_checkbox(body, index, checked, cbid=cbid)
         if new_body is None:
             raise ValueError("코멘트에서 해당 체크박스를 찾지 못했습니다.")
@@ -4861,32 +4876,30 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
 
     def comment_source(self, key, comment_id):
         """코멘트 원본 → 에디터용 HTML. 수정 로드 시 사용. 없으면 None.
-        (단일 코멘트 GET 은 일부 서버에서 미지원 → 리스트에서 id 로 찾아 견고하게.)
+        (단건 GET을 우선하고, 지원하지 않는 서버에서만 작은 페이지로 찾는다.)
         comment_format=html(prod) 이면 원본이 이미 HTML 이라 정화만, wiki 면 wiki_to_html."""
         from app.content.wikihtml import wiki_to_html
-        data = self.provider.get_json(
-            f"/rest/api/2/issue/{key}/comment",
-            params={"maxResults": 1000, "orderBy": "-created"})
-        for c in data.get("comments", []):
-            if str(c.get("id")) == str(comment_id):
-                body = c.get("body") or ""
-                if self._comment_fmt() == "html":
-                    # description 수정로드와 같은 형태 — 체크박스를 다시 살려 에디터가 태스크리스트로 든다.
-                    html = lift_mentions_html(sanitize_html(_revive_checkboxes(body))) if body.strip() else ""
-                else:
-                    # html_to_wiki가 태스크 항목을 체크박스 문단으로 저장한다. wiki_to_html만
-                    # 호출하면 그 문단이 이스케이프된 글자가 되어 수정 진입에서 체크리스트가
-                    # 사라지므로, 본문 표시 경로와 같은 복원기를 거친다.
-                    html = _revive_checkboxes(wiki_to_html(body, self._mention_name))
-                    html = self._resolve_wiki_attachment_images(key, html)
-                # 읽기용 코멘트와 마찬가지로 첨부 이미지는 앱의 인증 프록시를 거쳐야 한다.
-                # prod HTML 원본에는 /secure/attachment/... 가 남아 있는데 이를 그대로 에디터에
-                # 주면 브라우저가 localhost/secure/... 로 해석해, 게시 후에는 보이던 이미지가
-                # 수정 진입 순간 엑박이 된다. 저장 시 comment_field_value()가 다시 원본 URL로
-                # 되돌리므로 프록시된 편집 HTML을 반환해도 왕복 저장은 안정적이다.
-                html = self._proxy_media(html)
-                return {"id": str(comment_id), "html": html}
-        return None
+        from app.jira.comment_detail import read_raw_comment
+        c = read_raw_comment(self, key, comment_id)
+        if c is None:
+            return None
+        body = c.get("body") or ""
+        if self._comment_fmt() == "html":
+            # description 수정로드와 같은 형태 — 체크박스를 다시 살려 에디터가 태스크리스트로 든다.
+            html = lift_mentions_html(sanitize_html(_revive_checkboxes(body))) if body.strip() else ""
+        else:
+            # html_to_wiki가 태스크 항목을 체크박스 문단으로 저장한다. wiki_to_html만
+            # 호출하면 그 문단이 이스케이프된 글자가 되어 수정 진입에서 체크리스트가
+            # 사라지므로, 본문 표시 경로와 같은 복원기를 거친다.
+            html = _revive_checkboxes(wiki_to_html(body, self._mention_name))
+            html = self._resolve_wiki_attachment_images(key, html)
+        # 읽기용 코멘트와 마찬가지로 첨부 이미지는 앱의 인증 프록시를 거쳐야 한다.
+        # prod HTML 원본에는 /secure/attachment/... 가 남아 있는데 이를 그대로 에디터에
+        # 주면 브라우저가 localhost/secure/... 로 해석해, 게시 후에는 보이던 이미지가
+        # 수정 진입 순간 엑박이 된다. 저장 시 comment_field_value()가 다시 원본 URL로
+        # 되돌리므로 프록시된 편집 HTML을 반환해도 왕복 저장은 안정적이다.
+        html = self._proxy_media(html)
+        return {"id": str(comment_id), "html": html}
 
     def _resolve_wiki_attachment_images(self, key, html, *, attachments=None):
         """wiki의 ``!파일명!`` 이미지를 현재 티켓 첨부의 실제 content URL로 연결한다."""
