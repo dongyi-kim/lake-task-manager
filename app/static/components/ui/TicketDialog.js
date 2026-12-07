@@ -12,6 +12,7 @@ import TypeBadge from "./TypeBadge.js";
 import Avatar from "./Avatar.js";
 import CommentEditor from "./CommentEditor.js";
 import CommentBody from "./CommentBody.js";
+import TicketActionsButton from "./TicketActionsButton.js";
 import SettingsMenu from "./SettingsMenu.js";
 import LinkPicker from "./LinkPicker.js";
 import TransitionDialog from "./TransitionDialog.js";
@@ -56,7 +57,7 @@ const enrichmentPool = new RequestPool(2, 32);
 const MAX_DISPLAY_COMMENTS = 100;
 export default {
   name: "TicketDialog",
-  components: { TypeBadge, Avatar, CommentEditor, CommentBody, SettingsMenu, LinkPicker, FieldEdit, PriIcon,
+  components: { TypeBadge, Avatar, CommentEditor, CommentBody, TicketActionsButton, SettingsMenu, LinkPicker, FieldEdit, PriIcon,
                 TransitionDialog, DueText, NewChildDialog },
   // mode: dialog(모달, 기본) | page(새 창 전용 단독 페이지 — 오버레이·닫기 없음)
   props: { keyId: { type: String, required: true },
@@ -104,13 +105,16 @@ export default {
     this._cacheUpdated = (event) => {
       const { path, value } = event.detail || {};
       const base = '/api/ticket/' + encodeURIComponent(this.keyId);
+      if (event.detail.removed) {
+        if (path === base) {
+          const message = '티켓이 삭제되었거나 접근 권한이 없습니다. 작성 중인 내용은 보존했습니다.';
+          if (this.descEdit) this.descErr = message;
+          else this.err = message;
+        }
+        return; // Preserve displayed arrays until their owner replaces them or the dialog closes.
+      }
       if (path === base && !this.descEdit) {
         this.v = value;
-      }
-      if (path === base && event.detail.removed) {
-        const message = '티켓이 삭제되었거나 접근 권한이 없습니다. 작성 중인 내용은 보존했습니다.';
-        if (this.descEdit) this.descErr = message;
-        else this.err = message;
       }
       const commentsPath = '/api/issue/' + encodeURIComponent(this.keyId) + '/comments';
       if (path === commentsPath && !this.editingId && this.commentStartAt === 0) {
@@ -158,6 +162,7 @@ export default {
     // 안쪽 것을 두고 다이얼로그가 먼저 닫히면, 열려 있던 팝업의 투명 배경(fe-back)이 남아
     // 화면 전체가 안 눌리는 상태가 된다 — 실제로 그렇게 막혔다.
     this._onKey = (e) => {
+      if (document.querySelector('.ticket-action-dialog')) return;
       if (e.key !== "Escape") return;
       if (this.zoom) { this.zoom = null; return; }
       if (this.stOpen) { this.stOpen = false; return; }
@@ -182,6 +187,11 @@ export default {
     // 내 변경(전이·필드·하위생성)은 각 핸들러가 이미 처리하므로 changed===내키 는 건너뛴다.
     window.addEventListener("ticket-changed", this._onExtChanged = (e) => {
       const changed = e && e.detail && e.detail.key;
+      if (changed === this.keyId && e.detail.deleted) {
+        if (this.isPage) { this.v = null; this.err = '삭제된 티켓입니다.'; }
+        else this.$emit('close');
+        return;
+      }
       if (!changed || changed === this.keyId) return;
       const inChildren = (this.children || []).some((c) => c.key === changed);
       const inSiblings = (this.siblings || []).some((s) => s.key === changed);
@@ -1495,6 +1505,7 @@ export default {
             </template>
           </span>
           <span class="tb-actions">
+            <TicketActionsButton :ticket-key="keyId" :summary="v?.summary || ''" />
             <!-- 단독 페이지는 nav 가 없다 → Home·검색·테마를 타이틀바에서 제공.
                  순서: [Home] [검색] [Jira에서 열기] [Dark]
                  검색·테마는 헤더와 **같은 클래스/마크업**을 써서 모양을 일치시킨다.

@@ -171,6 +171,11 @@ def test_explicitly_unassigned_source_is_preserved(jira_client_factory):
 
 def test_multi_page_family_manifest_never_collects_full_bodies(jira_client_factory):
     client, rows, reads, _writes, _failing = clone_client(jira_client_factory)
+    metadata_reads, metadata = [], client.create_fields
+    def read_metadata(kind, **kwargs):
+        metadata_reads.append(kind)
+        return metadata(kind, **kwargs)
+    client.create_fields = read_metadata
     rows['DL-1']['subtasks'] = []
     for index in range(2, 44):
         key = 'DL-' + str(index)
@@ -186,6 +191,7 @@ def test_multi_page_family_manifest_never_collects_full_bodies(jira_client_facto
     assert has_body is False
     assert len(receipt['result']) == 43
     assert len([path for path, _params in reads if path == '/rest/api/2/search']) == 3
+    assert sorted(metadata_reads) == ['Sub-task', 'Task']
 
 
 def test_oversized_source_pages_shrink_before_resuming_the_clone(jira_client_factory):

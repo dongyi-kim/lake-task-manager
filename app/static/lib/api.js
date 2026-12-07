@@ -715,10 +715,20 @@ export const api = {
   // 상태 전이 메뉴 — **memo**(같은 상태에선 안정적, 유휴 워밍이 재사용). 전이하면 evict(key) 로 비워진다
   // (doTransition·ticket-changed 가 key memo 를 털어 낡은 전이목록으로 400 나는 걸 막는다).
   ticketMenu: (key) => req("/api/ticket/" + encodeURIComponent(key) + "/menu"),
+  cloneTicket: (key, body) => jsonReq("/api/ticket/" + encodeURIComponent(key) + "/clone", "POST", body,
+    { mutation: true, timeoutMs: 18 * 60 * 1000 }).then(r => { _memo.invalidateAll(); return r; }),
   setAssignee: (key, assignee) => jsonReq("/api/ticket/" + encodeURIComponent(key) + "/assignee",
                                           "PUT", { assignee }).then((r) => { evict(key); evictLists(); return r; }),
-  deleteTicket: (key) => req("/api/ticket/" + encodeURIComponent(key), { method: "DELETE" })
-                           .then((r) => { forgetTicket(key); evictLists(); return r; }),
+  deleteTicket: (key, options = {}) => {
+    const query = [];
+    if (options.clientMutationId) query.push('clientMutationId=' + encodeURIComponent(options.clientMutationId));
+    if (options.deleteSubtasks) query.push('deleteSubtasks=true');
+    return req("/api/ticket/" + encodeURIComponent(key) + (query.length ? '?' + query.join('&') : ''),
+      { method: "DELETE", mutation: true }).then(r => {
+        for (const removed of new Set([key, ...(r.deletedKeys || [])])) forgetTicket(removed);
+        evictLists(); return r;
+      });
+  },
   transitions: (key) => req("/api/ticket/" + encodeURIComponent(key) + "/transitions"),
   doTransition: transitionReq,                                                           // 본인 댓글 판정
   // 빈 쿼리(팝업 첫 오픈)의 기본 추천 목록은 **memo** — 담당/보고 picker 를 다시 열 때 즉시.
