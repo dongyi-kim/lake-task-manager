@@ -5176,12 +5176,19 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
     # ── 담당자 ────────────────────────────────────────────────────────
     def set_assignee(self, key, user_id):
         """담당자 지정/해제. user_id 가 비면 해제(Jira 는 name=null 로 받는다)."""
+        started = time.time()
+        parent, epic = self._lineage_of(key)
         self.provider.put_json(f"/rest/api/2/issue/{key}/assignee",
                                {"name": user_id or None})
         self._invalidate_ticket(key)
         self._invalidate_people_views()   # 담당 변경 → 전/후 담당자의 워크로드/활동 집계가 낡는다
         self._record_mutation(MutationEvent(
             "assignee", key, changed_fields=("assignee",)))
+        try:
+            from app.jira.assignee_display import patch_assignee
+            patch_assignee(self, key, user_id, started, parent, epic)
+        except Exception:
+            self._log_once('assignee-display', '[cache] 담당자 변경은 완료했지만 표시 캐시를 갱신하지 못했습니다.')
         return {"ok": True}
 
     def delete_issue(self, key, *, delete_subtasks=False):

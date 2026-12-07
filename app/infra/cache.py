@@ -502,6 +502,25 @@ class Cache:
             self._conn.commit()
             return True
 
+    def patch_values(self, keys, transform, *, before, fence):
+        """Patch confirmed fields in older active rows; retain age and invalidation evidence."""
+        with self._lock:
+            if self._write_fence != fence:
+                return
+            try:
+                for key in dict.fromkeys(keys):
+                    row = self._conn.execute("SELECT payload,fetched_at FROM cache WHERE key=?", (key,)).fetchone()
+                    if row is None or row[1] > before:
+                        continue
+                    value = transform(json.loads(row[0]))
+                    if value is not None:
+                        self._conn.execute("UPDATE cache SET payload=? WHERE key=?",
+                            (json.dumps(value, ensure_ascii=False), key))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
     def set_if_fence(self, key, value, ttl, fence, *, fetched_at=None, upstream_validated=True):
         """Store only when no invalidation happened after the producer started."""
         with self._lock:

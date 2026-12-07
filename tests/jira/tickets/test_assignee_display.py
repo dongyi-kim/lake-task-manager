@@ -1,0 +1,45 @@
+"""A confirmed field change updates stale display values without resetting source age."""
+from app.auth.inprocess import InProcessProvider
+from app.infra.cache_policy import CachePolicy
+
+
+def test_assignment_updates_cached_badge_and_parent_without_an_extra_jira_read(jira_client_factory):
+    client = jira_client_factory(lambda *_args, **_kwargs: {})
+    client._provider = InProcessProvider()
+    client.cache.configure(CachePolicy())
+    client.cache.revalidator = lambda *_args, **_kwargs: None
+    client._submit_bg = lambda *_args, **_kwargs: None
+    root = client.create_child(None, 'Task', 'assignee display root')['key']
+    child = client.create_child(root, client.child_types(root)[0], 'assignee display child', parent_is_epic=False)['key']
+    client.ticket_children(root)
+    client.ticket_badge(child)
+    cache_key = 'issueL:' + client.env + ':' + child
+    before = client.cache.metadata(cache_key)
+    reads, get = [], client.provider.get_json
+    def read(*args, **kwargs):
+        reads.append(args[0])
+        return get(*args, **kwargs)
+    client.provider.get_json = read
+    client.set_assignee(child, 'test.ui02')
+    assert reads == []
+    assert client.ticket_badge(child)['assigneeId'] == 'test.ui02'
+    assert client.ticket_children(root)[0]['assigneeId'] == 'test.ui02'
+    assert reads == []
+    after = client.cache.metadata(cache_key)
+    assert after['fetchedAt'] == before['fetchedAt'] and after['freshUntil'] <= before['freshUntil']
+
+
+def test_display_patch_never_overwrites_newer_rows_or_revives_removed_values(jira_client_factory):
+    import time
+    cache = jira_client_factory(lambda *_args, **_kwargs: {}).cache
+    cache.set('issueL:mock:DL-1', {'name': 'newer source'}, 900)
+    original = cache.get_with_metadata('issueL:mock:DL-1')[0]
+    fence = cache.fence()
+    cache.patch_values(['issueL:mock:DL-1'], lambda _value: {'name': 'stale patch'}, before=time.time() - 5, fence=fence)
+    assert cache.get_with_metadata('issueL:mock:DL-1')[0] == original
+    cache.invalidate('issueL:mock:DL-1')
+    cache.patch_values(['issueL:mock:DL-1'], lambda _value: {'name': 'wrong generation'}, before=time.time() + 5, fence=fence)
+    assert cache.get_with_metadata('issueL:mock:DL-1', retained=True)[0] == original
+    cache.forget('issueL:mock:DL-1')
+    cache.patch_values(['issueL:mock:DL-1'], lambda _value: {'name': 'revived'}, before=time.time() + 5, fence=cache.fence())
+    assert cache.metadata('issueL:mock:DL-1') is None
