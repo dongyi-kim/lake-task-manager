@@ -47,6 +47,8 @@ export function requestFailure(error, { service = 'jira', operation = 'read', co
   service = String(value('service') || service || 'jira').toLowerCase();
   const label = { jira: 'Jira', confluence: 'Confluence', app: '앱' }[service] || '서비스';
   const safeRead = operation === 'read';
+  const loginRequired = status !== 403 && explicit !== 'permission' && !value('authRecovered') && !value('authRecoveryPending')
+    && (status === 401 || value('needLogin') === true || explicit === 'auth');
   const result = (kind, title, detail, canRetry = false, needsLogin = false) => ({
     kind, title, detail, technical: technicalText(error), service, uncertain, canRetry, needsLogin,
   });
@@ -54,14 +56,16 @@ export function requestFailure(error, { service = 'jira', operation = 'read', co
     ? '잠시 후 이 내용만 다시 불러올 수 있습니다.'
     : '입력한 내용을 유지한 채 처리 결과를 확인한 뒤 다시 진행해 주세요.';
   if (uncertain) return result('uncertain', '요청의 처리 결과를 확인해야 합니다',
-    '서버에서 작업이 처리되었을 수 있습니다. 입력을 유지하고 이 화면의 결과 확인이나 같은 요청으로 이어가기 기능을 이용해 주세요.');
+    '서버에서 작업이 처리되었을 수 있습니다. 입력을 유지하고 이 화면의 결과 확인이나 같은 요청으로 이어가기 기능을 이용해 주세요.', false, loginRequired);
   if (partial && safeRead && status !== 401 && status !== 403 && !['auth', 'permission'].includes(explicit))
     return result('partial', '일부 내용을 불러오지 못했습니다',
       '불러온 내용을 유지하고 있습니다. 필요한 부분만 다시 불러올 수 있습니다.', true);
   if (partial && !safeRead) return result('partial', '일부 작업의 결과를 확인해야 합니다',
-    '완료된 작업이 있을 수 있습니다. 현재 내용을 유지하고 처리 결과를 확인한 뒤 남은 작업을 진행해 주세요.');
+    '완료된 작업이 있을 수 있습니다. 현재 내용을 유지하고 처리 결과를 확인한 뒤 남은 작업을 진행해 주세요.', false, loginRequired);
   if (status === 403 || explicit === 'permission') return result('permission', '이 작업을 수행할 권한이 없습니다',
     `${label}에서 접근 권한을 확인하거나 관리자에게 권한을 요청해 주세요. 다른 내용은 계속 확인할 수 있습니다.`);
+  if (status === 404) return result('not-found', '요청한 내용을 찾을 수 없습니다',
+    '주소나 티켓 번호를 확인해 주세요. 내용이 삭제되었거나 더 이상 공개되지 않았을 수 있습니다.');
   if (value('authRecovered') === true) return result('auth-recovered', `${label} 연결을 복구했습니다`,
     safeRead ? '이 내용만 다시 불러올 수 있습니다.' : '입력한 내용을 확인한 뒤 원래 제출 버튼으로 다시 진행해 주세요.', safeRead);
   if (value('authRecoveryPending') === true) return result('auth-pending', `${label} 연결을 확인하고 있습니다`,
@@ -81,6 +85,6 @@ export function requestFailure(error, { service = 'jira', operation = 'read', co
       ? message.slice(0, 400) : '입력값이나 최신 원문을 확인한 뒤 원래 제출 버튼으로 다시 진행해 주세요.';
     return result('validation', '입력한 내용이나 현재 상태를 확인해 주세요', detail);
   }
-  return result('unknown', context ? `${context}: 요청을 완료하지 못했습니다` : '요청을 완료하지 못했습니다',
+  return result('unknown', '요청을 완료하지 못했습니다',
     typeof error === 'string' ? error.slice(0, 400) : retryHint, safeRead);
 }

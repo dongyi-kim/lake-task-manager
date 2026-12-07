@@ -61,7 +61,8 @@ export default {
                 SubtaskFoldBar, TicketUpdateMark, TaskFindBar },
   data() {
     return {
-      model: null, loading: false, err: "", streamError: null, actionError: null, actionOperation: "read", actionContext: "", actionMessage: "", childSync: {},
+      model: null, loading: false, err: "", streamError: null, streamActive: false, retryPending: false,
+      actionError: null, actionOperation: "read", actionContext: "", actionMessage: "", childSync: {},
       streamAxes: {
         todo: { state: "loading", chunks: 0 },
         inprogress: { state: "loading", chunks: 0 },
@@ -204,6 +205,7 @@ export default {
     this._loadSeq = (this._loadSeq || 0) + 1;
     if (this._streamAbort) this._streamAbort.abort();
     if (this._taskRetryTimer) clearTimeout(this._taskRetryTimer);
+    this.streamActive = false; this.retryPending = false;
     if (this._epicMetaTimer) clearTimeout(this._epicMetaTimer);
     window.removeEventListener("ticket-changed", this._onChanged);
     window.removeEventListener("auth-ok", this._authok);
@@ -554,10 +556,13 @@ export default {
     },
     _scheduleTaskRetry(cacheKey, attempt) {
       if (this._taskRetryTimer) clearTimeout(this._taskRetryTimer);
+      this.retryPending = false;
       const delay = TASK_RETRY_DELAYS[attempt - 1];
       if (delay === undefined) return false;
+      this.retryPending = true;
       this._taskRetryTimer = setTimeout(() => {
         this._taskRetryTimer = null;
+        this.retryPending = false;
         if (this._activeCacheKey !== cacheKey) return;
         if (!this._refreshActive) { this._refreshDirty = true; return; }
         // 성공 leaf는 strict cache hit다. 이 quiet stream은 실패해 cache가 생기지 않은 leaf만
@@ -577,6 +582,7 @@ export default {
         clearTimeout(this._taskRetryTimer);
         this._taskRetryTimer = null;
       }
+      this.retryPending = false;
       if (this._axisPageKey !== key) {
         this._axisPageKey = key;
         this.resetAxisPages();
@@ -584,6 +590,7 @@ export default {
       const cache = this._mcache || (this._mcache = {});
       if (this._streamAbort) this._streamAbort.abort();
       const controller = this._streamAbort = new AbortController();
+      this.streamActive = true;
       const seq = this._loadSeq = (this._loadSeq || 0) + 1;
       // Global seq switches the visible filter immediately.  Per-key generation additionally
       // fences two overlapping loads of the *same* filter, where both otherwise alias cache[key].
@@ -767,7 +774,9 @@ export default {
         }
       }
       finally {
-        if (seq === this._loadSeq && this._streamAbort === controller) this._streamAbort = null;
+        if (seq === this._loadSeq && this._streamAbort === controller) {
+          this._streamAbort = null; this.streamActive = false;
+        }
       }
       // 화면은 progressive snapshot을 계속 그린다. 이 대기는 수정 후 membership 토스트처럼
       // 완전한 Parent/SubTask 정본이 필요한 호출자에게만 load 완료 시점을 늦춘다.
@@ -1539,7 +1548,7 @@ export default {
     </div>
 
     <RequestNotice :error="err || streamError" service="jira" context="내 Task" :retry="() => load({ quiet: true })"
-                   :busy="busy || !!_streamAbort || !!_taskRetryTimer" :cached="!!model" />
+                   :busy="streamActive || retryPending" :cached="!!model" />
     <RequestNotice :error="actionError" service="jira" :context="actionContext" :operation="actionOperation" />
     <p v-if="actionMessage" class="mt-err" role="alert">{{ actionMessage }}</p>
 

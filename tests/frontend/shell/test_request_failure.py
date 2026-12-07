@@ -35,6 +35,8 @@ SCENARIOS = {
         assert.equal(result.canRetry,false);
       }
       assert.equal(requestFailure({message:'login required; HTTP 401'}).needsLogin,false);
+      assert.equal(requestFailure({status:404}).kind,'not-found');
+      assert.equal(requestFailure({status:404}).canRetry,false);
     """,
     "authentication_is_explicit_and_service_specific": r"""
       const result=requestFailure({status:401,service:'confluence'});
@@ -60,7 +62,8 @@ SCENARIOS = {
     "unknown_write_outcome_requires_reconciliation_not_resubmission": r"""
       const value=requestFailure({status:401,needLogin:true,uncertain:true},{operation:'write'});
       assert.equal(value.kind,'uncertain'); assert.equal(value.uncertain,true);
-      assert.equal(value.canRetry,false); assert.equal(value.needsLogin,false);
+      assert.equal(value.canRetry,false); assert.equal(value.needsLogin,true);
+      assert.equal(requestFailure({status:403,needLogin:true,uncertain:true},{operation:'write'}).needsLogin,false);
       const partial=requestFailure({status:503,partial:true},{operation:'write'});
       assert.equal(partial.kind,'partial'); assert.equal(partial.canRetry,false);
       assert.equal(requestFailure({name:'AbortError',uncertain:true},{operation:'write'}).kind,'uncertain');

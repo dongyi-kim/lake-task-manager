@@ -79,6 +79,21 @@ def test_ui_and_mcp_requests_join_same_jira_attempt_and_validate_service(bridge,
     assert not bridge.main.request_service_login("jira")["started"]
     assert bridge.main.request_service_login("confluence")["started"]
     assert dispatched == ["jira", "confluence"]
+
+
+def test_browser_login_selects_service_and_reads_the_same_attempt_without_starting_another(bridge, monkeypatch):
+    import asyncio
+    main = bridge.main
+    dispatched = []
+    monkeypatch.setattr(main, '_dispatch_login', dispatched.append)
+    first = asyncio.run(main.api_login_route(service='confluence'))
+    assert first['started'] and dispatched == ['confluence']
+    status = asyncio.run(main.api_login_status_route(service='confluence'))
+    assert status['attemptId'] == first['attemptId'] and status['pending']
+    assert dispatched == ['confluence']
+    main.complete_login_request('confluence', True, first['attemptId'])
+    assert asyncio.run(main.api_login_status_route(service='confluence'))['succeeded']
+    assert main.login_request_status('jira')['state'] == 'idle'
     with pytest.raises(ValueError):
         bridge.main.request_service_login("unconfigured")
 

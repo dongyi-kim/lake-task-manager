@@ -178,3 +178,26 @@ def test_inline_field_failure_remains_visible_after_picker_closes(notice_ui):
     expect(page.get_by_role('button', name='Low', exact=True)).to_be_visible()
     expect(notice.get_by_role('button', name='다시 불러오기')).to_have_count(0)
     assert page.evaluate('fieldWrites') == 1
+
+
+def test_partial_task_stream_releases_busy_state_and_never_blocks_explicit_login(notice_ui):
+    page, expect = notice_ui
+    page.on('console', lambda message: print(message.text) if message.type == 'error' else None)
+    mount(page, 'views/MyTasksView', """
+      api.me = async () => ({modules:[],allModules:[]});
+      api.myTasksStream = async (params, publish) => {
+        publish({type:'snapshot',contract:'task-snapshot.v1',requestToken:params.requestToken,sequence:1,
+          model:{groups:[],epics:[],counts:{total:0,overdue:0,today:0,week:0,done:0}},done:true,
+          completedLeaves:[{axis:'todo',status:'error',error:{kind:'auth'}}],
+          partialErrors:[{kind:'auth',message:'fixture partial auth'}]});
+        await new Promise(resolve => {window.finishTaskStream=resolve;});
+      };
+    """)
+    notice = page.locator('.mytasks .request-notice[data-kind=auth]')
+    expect(notice).to_be_visible()
+    expect(notice).to_have_attribute('aria-busy', 'true')
+    expect(notice.get_by_role('button', name='Jira 로그인')).to_be_enabled()
+    page.evaluate('finishTaskStream()')
+    expect(notice).to_have_attribute('aria-busy', 'false')
+    notice.get_by_role('button', name='Jira 로그인').click()
+    assert page.evaluate('loginRequests') == [{'service':'jira'}]

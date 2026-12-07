@@ -321,7 +321,8 @@ async function streamNdjson(path, onEvent, signal) {
       if (reader) await reader.cancel().catch(() => {});
     }
   } catch (error) {
-    if (timedOut) throw new Error("요청 시간이 초과되었습니다. 앱은 계속 실행 중이며 잠시 후 다시 시도할 수 있습니다.");
+    if (timedOut) throw Object.assign(new Error("요청 시간이 초과되었습니다. 앱은 계속 실행 중이며 잠시 후 다시 시도할 수 있습니다."),
+      {reason: 'request_timeout', retryable: true});
     throw error;
   } finally {
     releasePriority?.();
@@ -511,10 +512,11 @@ export const api = {
   authProbe: () => req("/api/auth/probe", { method: "POST", timeoutMs: 45 * 1000 }),
   recoverAuth: (signal) => authRecovery.recover(authRecovery.generation, signal),
   waitForAuth: (signal) => authRecovery.wait(authRecovery.generation, signal),
-  login: () => {
-    const generation = ++_authGeneration;
-    return req("/api/login", { method: "POST", timeoutMs: 30 * 1000 }).then(result => {
-      if (generation === _authGeneration) watchAuth(); // explicit login may be the first auth event
+  login: (service = 'jira') => {
+    const generation = service === 'jira' ? ++_authGeneration : null;
+    const path = '/api/login' + (service === 'jira' ? '' : '?service=' + encodeURIComponent(service));
+    return req(path, { method: "POST", timeoutMs: 30 * 1000 }).then(result => {
+      if (service === 'jira' && generation === _authGeneration) watchAuth(); // explicit login may be the first auth event
       return result;
     });
   },
