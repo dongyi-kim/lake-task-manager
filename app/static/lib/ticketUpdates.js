@@ -15,6 +15,10 @@ export function commentUpdateAt(comment, now = Date.now()) {
   return Math.max(0, ...[comment?.updated, comment?.date || comment?.created]
     .map(updateTimestamp).filter(time => time <= now));
 }
+// A future/unknown edit cannot prove an already-read version for folding.
+export function commentVersionAt(comment) {
+  return Math.max(updateTimestamp(comment?.updated), updateTimestamp(comment?.date || comment?.created));
+}
 const MAJOR_KINDS = new Set(["created", "status", "assignee", "reporter", "resolution", "duedate",
   "priority", "summary", "description", "components", "component", "labels", "parent", "epic", "epic-link", "epic link", "sprint"]);
 export function isMajorHistoryUpdate(event) {

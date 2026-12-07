@@ -481,6 +481,10 @@ window.addEventListener('force-refresh', () => {
 // covers writes from MCP, HTTP and other tabs. Neither path discards display data.
 window.addEventListener('ticket-changed', () => _memo.invalidateAll());
 
+export const commentBodyPath = (key, comment) => '/api/issue/' + encodeURIComponent(key)
+  + '/comments/' + encodeURIComponent(comment.id)
+  + '?version=' + encodeURIComponent(comment.updated || comment.date || '');
+
 export const api = {
   health: () => req("/api/health").then(health => { rememberDraftContext(health); return health; }),                                    // 로그인 상태 — memo 제외
   raw: (path, opts) => req(path, opts),                                // memo 없이 매번 조회(설정 메뉴 등)
@@ -739,6 +743,7 @@ export const api = {
       .then((r) => { evict(encodeURIComponent(key)); return r; }),
   commentSource: (key, cid) =>                                         // 수정 로드(markdown), memo 제외
     req("/api/ticket/" + encodeURIComponent(key) + "/comment/" + encodeURIComponent(cid) + "/source"),
+  commentBody: (key, comment, signal) => get(commentBodyPath(key, comment), { signal }),
   // 본문/코멘트 안 index 번째 체크박스 토글 → 서버가 원본 필드의 그 체크박스만 뒤집어 저장.
   toggleCheckbox: (key, body) =>
     jsonReq("/api/ticket/" + encodeURIComponent(key) + "/checkbox", "POST", body)

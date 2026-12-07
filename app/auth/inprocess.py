@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from .base import (AuthProvider, MULTIPART_HEADERS, PRIO_WRITE, SessionExpired,
                    UpstreamError, WRITE_HEADERS, upstream_priority)
 from .issue_create import check_create_body, log_create_response
+from .comment_read import unsupported_comment_detail
 
 # dev 전용 — mock 에 **의도적 지연**을 넣어 prod(SSO 직렬·원격) 체감을 흉내 낸다(통합 시나리오 테스트용).
 #   LAKE_MOCK_LATENCY_MS       모든 상류 요청 기본 지연(ms)
@@ -68,6 +69,8 @@ class InProcessProvider(AuthProvider):
             _sleep_for(path, params)
             return self._client.get(path, params=params or {})
         r = self._serial(do, priority)
+        if unsupported_comment_detail(path, r.status_code):
+            raise UpstreamError(r.status_code, path, r.text)
         # Confluence permission/validation/outage responses are not Jira logouts.
         # Keep the legacy Jira fixture behavior until its own transport contracts change.
         resource = urlsplit(path).path

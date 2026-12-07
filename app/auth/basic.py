@@ -5,6 +5,7 @@ import requests
 from .base import (AuthProvider, MULTIPART_HEADERS, SessionExpired, UpstreamError, UpstreamUnavailable,
                    WRITE_HEADERS, XSRF_HEADER)
 from .issue_create import check_create_body, log_create_response
+from .comment_read import unsupported_comment_detail
 
 
 class BasicAuthProvider(AuthProvider):
@@ -23,6 +24,8 @@ class BasicAuthProvider(AuthProvider):
     def _get(self, path, params):
         url = path if path.startswith(("http://", "https://")) else self.base + path
         r = self.session.get(url, params=params, timeout=self.REQUEST_TIMEOUT)
+        if unsupported_comment_detail(url, r.status_code):
+            raise UpstreamError(r.status_code, path, r.text)
         if r.status_code in (401, 403) or r.status_code >= 500:
             raise SessionExpired(f"HTTP {r.status_code} on {path}")
         r.raise_for_status()

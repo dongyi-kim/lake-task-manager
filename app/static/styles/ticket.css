@@ -628,6 +628,8 @@ div.zoomable > .zoom-btn { top: -3px; right: 2px; transform: translateY(-100%); 
 /* 코멘트는 이제 HTML(<p>/<br>) 렌더 → white-space:normal. (pre-wrap 이면 태그 사이 개행이
    실제 줄바꿈으로 렌더돼 문단마다 빈 줄이 겹치는 문제. 코드블록은 pre.code 가 자체 pre 유지) */
 .tkt-cmt-b { font-size: 12.5px; white-space: normal; word-break: break-word; }
+.cmt-body-html.folded { max-height: 240px; overflow: hidden; }
+.cmt-fold { margin-top: 6px; }
 
 /* 상위 티켓 설명 (Sub-Task) — '설명'과 같은 섹션 헤더 + 짧은 토글. 설명 섹션 바로 위에 온다 */
 .pdesc { margin-top: 18px; }

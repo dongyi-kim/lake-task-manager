@@ -239,10 +239,10 @@ def test_prod_comment_source_proxies_attachment_image_for_edit_and_unproxies_on_
     class Provider:
         @staticmethod
         def get_json(*args, **kwargs):
-            return {"comments": [{
+            return {
                 "id": "42",
                 "body": '<p>before<img src="/secure/attachment/9/paste.png" alt="paste.png"></p>',
-            }]}
+            }
 
     c._provider = Provider()
     c._provider_built = True
@@ -269,11 +269,11 @@ def test_prod_comment_source_preserves_mention_through_edit_and_republish():
     class Provider:
         @staticmethod
         def get_json(*args, **kwargs):
-            return {"comments": [{
+            return {
                 "id": "43",
                 "body": ('<p>담당 <a class="user-hover" '
                          'href="/secure/ViewProfile.jspa?name=skcc.x1103">이준서</a> 님</p>'),
-            }]}
+            }
 
     c._provider = Provider()
     c._provider_built = True
@@ -298,11 +298,11 @@ def test_wiki_comment_source_revives_task_checkboxes_for_editing():
     class Provider:
         @staticmethod
         def get_json(*args, **kwargs):
-            return {"comments": [{
+            return {
                 "id": "44",
                 "body": ('<p dir="auto"><input id="task-1" type="checkbox" '
                          'checked="checked" />완료 항목</p>'),
-            }]}
+            }
 
     c._provider = Provider()
     c._provider_built = True
@@ -323,7 +323,7 @@ def test_wiki_comment_source_resolves_attached_image_for_editing():
     class Provider:
         @staticmethod
         def get_json(*args, **kwargs):
-            return {"comments": [{"id": "45", "body": "이미지 !paste-roundtrip.png!"}]}
+            return {"id": "45", "body": "이미지 !paste-roundtrip.png!"}
 
     c._provider = Provider()
     c._provider_built = True

@@ -11,6 +11,7 @@ import { TYPE_BG, statusLabel, typeLabel, sigColor, categoryColor } from "../../
 import TypeBadge from "./TypeBadge.js";
 import Avatar from "./Avatar.js";
 import CommentEditor from "./CommentEditor.js";
+import CommentBody from "./CommentBody.js";
 import SettingsMenu from "./SettingsMenu.js";
 import LinkPicker from "./LinkPicker.js";
 import TransitionDialog from "./TransitionDialog.js";
@@ -29,7 +30,7 @@ import {
 } from "../ticket-dialog/model.js";
 import { recordOpen } from "../../lib/recent.js";
 import { observeTicketUpdates, ticketUpdateMetadata, acknowledgeTicketUpdates, ingestTicketUpdates,
-  updateTimestamp, commentUpdateAt, isRecentUnread, isMajorHistoryUpdate } from "../../lib/ticketUpdates.js";
+  updateTimestamp, commentUpdateAt, commentVersionAt, isRecentUnread, isMajorHistoryUpdate } from "../../lib/ticketUpdates.js";
 import { highlightIn as hljsHighlight, ensureHljsTheme } from "../../lib/hljs.js";
 import { loadTiptap } from "../../lib/tiptap.js";
 import { confirmBox } from "../../lib/confirm.js";
@@ -55,7 +56,7 @@ const enrichmentPool = new RequestPool(2, 32);
 const MAX_DISPLAY_COMMENTS = 100;
 export default {
   name: "TicketDialog",
-  components: { TypeBadge, Avatar, CommentEditor, SettingsMenu, LinkPicker, FieldEdit, PriIcon,
+  components: { TypeBadge, Avatar, CommentEditor, CommentBody, SettingsMenu, LinkPicker, FieldEdit, PriIcon,
                 TransitionDialog, DueText, NewChildDialog },
   // mode: dialog(모달, 기본) | page(새 창 전용 단독 페이지 — 오버레이·닫기 없음)
   props: { keyId: { type: String, required: true },
@@ -396,6 +397,7 @@ export default {
       this._updateCommentsQueuedAfter = 0;
       this._updateCommentsRequiredAfter = 0;
       this._updateCommentsEvidence = null;
+      this._commentBodyReceipts = new Map();
       const openedAt = this.updateOpenedAt;
       observeTicketUpdates([key], { force: true }).then(ok => {
         if (!ok || this._updateViewKey !== key || this.updateOpenedAt !== openedAt) return;
@@ -420,6 +422,11 @@ export default {
       this.commentStartAt = 0;
       this.commentTotal = coverage?.total ?? metadata?.commentsTotal ?? null;
       this.comments = this.boundedComments(rows);
+      this._commentBodyReceipts = new Map();
+      this._updateCommentsEvidence.enumerationComplete = this._updateCommentsEvidence.fetchedAt > 0
+        && this.commentTotal === rows.length && this.comments.length === rows.length
+        && rows.every(row => row.id != null && String(row.id))
+        && new Set(rows.map(row => String(row.id))).size === rows.length;
       if (this.comments.length !== rows.length || this.comments.some(c => c.bodyTooLarge)) this._updateCommentsEvidence.complete = false;
       this.commentPaged = (this.commentTotal || rows.length) > MAX_DISPLAY_COMMENTS;
       this.commentPageTrail = [];
@@ -427,13 +434,7 @@ export default {
         ? null : this.comments.length || null;
     },
     boundedComments(rows) {
-      let characters = 0;
-      return (rows || []).slice(0, MAX_DISPLAY_COMMENTS).map(row => {
-        const size = (row.html || '').length;
-        characters += size;
-        return size > 128 * 1024 || characters > 512 * 1024
-          ? { ...row, html: '', bodyTooLarge: true } : row;
-      });
+      return (rows || []).slice(0, MAX_DISPLAY_COMMENTS);
     },
     async loadCommentPage(startAt) {
       if (this.commentPageBusy || this.editingId || startAt == null) return;
@@ -487,6 +488,8 @@ export default {
       pending.then(value => {
         if (!fresh()) return;
         if (complete && !value?.complete) {
+          if (value?.incompleteReason === 'comment_too_large' && this._updateCommentsEvidence?.complete
+              && value.total === this.commentTotal) return;
           this._updateCommentsFailedAt = Date.now();
           if (['byte_budget', 'cap_exceeded', 'resource_pressure', 'time_budget', 'body_too_large', 'comment_too_large'].includes(value?.incompleteReason)) {
             this.commentPaged = true; this.commentTotal = value.total ?? this.commentTotal;
@@ -1155,7 +1158,34 @@ export default {
       return childCard(c, this.v && this.v.due);
     },
     // Jira의 댓글 편집 권한은 저장/삭제 요청에서 확인한다. 로컬 작성자 비교로 기능을 숨기지 않는다.
-    canEdit(c) { return !!c && !c.bodyTooLarge; },
+    canEdit(c) { return !!c; },
+    commentWasRead(c) {
+      const baseline = this.commentReadBaseline(), changed = commentVersionAt(c);
+      return this.updatesReady && baseline > 0 && changed > 0 && changed <= baseline;
+    },
+    commentReadBaseline() { return this.updatesReady ? updateTimestamp(this.updateBaseline) : 0; },
+    commentBodyLoaded(comment, receipt) {
+      const evidence = this._updateCommentsEvidence;
+      if (comment?.bodyTooLarge && this.comments?.includes(comment) && evidence?.enumerationComplete && receipt?.complete
+          && receipt.id === String(comment.id) && receipt.version > 0
+          && receipt.version === commentVersionAt(comment)
+          && typeof receipt.fetchedAt === 'number' && receipt.fetchedAt > 0) {
+        this._commentBodyReceipts.set(receipt.id, receipt.version);
+        if (!evidence.complete && this.comments.every(row => !row.bodyTooLarge
+            || this._commentBodyReceipts.get(String(row.id)) === commentVersionAt(row))) {
+          // A fresh enumeration pins each body version. Reusing that exact body
+          // does not advance the original list's source age or claim unseen pages.
+          evidence.complete = true; this.commentPaged = false;
+          this.$nextTick(this.acknowledgeDisplayedUpdates);
+        }
+      }
+      if (this._commentAugmentQueued) return;
+      this._commentAugmentQueued = true;
+      this.$nextTick(() => {
+        this._commentAugmentQueued = false;
+        this.augment(); this.posCollapse();
+      });
+    },
     reloadComments() {
       return this.retryPanel("comments");
     },
@@ -1986,10 +2016,9 @@ export default {
                   <CommentEditor v-if="editingId === c.id" :ticket-key="tk" :mention-users="mentionUsers" :initial="editInitial" :draft-scope="'comment:' + tk + ':' + c.id"
                     submit-label="저장" :submit-fn="(md) => submitEdit(c, md)"
                     @submitted="onEdited" @cancel="cancelEdit" />
-                  <div v-else-if="c.bodyTooLarge" class="tkt-cmt-b muted">
-                    내용이 큰 댓글입니다. <a :href="c.originalUrl || v?.url" target="_blank" rel="noopener">Jira에서 댓글 보기 · 수정</a>
-                  </div>
-                  <div v-else class="tkt-cmt-b tkt-desc" @click="(e) => onContentClick(e, c)" v-html="c.html"></div>
+                  <CommentBody v-else :ticket-key="tk" :comment="c" :already-read="commentWasRead(c)"
+                    :read-through="commentReadBaseline()" @loaded="(receipt) => commentBodyLoaded(c, receipt)"
+                    @content-click="(e) => onContentClick(e, c)" />
                 </div>
               </div>
               <div v-if="commentPaged || commentStartAt || commentNext != null" class="cmt-sort" aria-label="댓글 페이지">
