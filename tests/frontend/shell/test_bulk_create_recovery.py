@@ -78,7 +78,7 @@ def test_bulk_ui_reconciles_lost_chunk_without_new_ids_or_false_failures():
     globalThis.deps={...mod,api:{},newMutationId:()=> 'bulk:dialog:id',formDraft:()=>({}),
       copyText:noops,pushToast:noops,fromBackdrop:noops,
       validateBulk:noops,exampleJson:noops,fieldDocs:noops,buildLlmPrompt:noops,categoryColor:noops,
-      errorLines:noops,TypeBadge:{},JsonEditor:{},PriIcon:{},Avatar:{},DueText:{}};
+      errorLines:noops,RequestNotice:{},TypeBadge:{},JsonEditor:{},PriIcon:{},Avatar:{},DueText:{}};
     const names=Object.keys(globalThis.deps).join(',');
     const componentSource='const {'+names+'}=globalThis.deps;\n'+dialog.replace(/^import .*;$/gm,'');
     const {default:component}=await import('data:text/javascript;base64,'+Buffer.from(componentSource).toString('base64'));
@@ -101,7 +101,7 @@ def test_bulk_ui_reconciles_lost_chunk_without_new_ids_or_false_failures():
     for(const field of Object.keys(scope)) {
       currentScope={...scope,[field]:'changed'};
       await vm.create(); assert.equal(payloads.length,2); assert.equal(vm.creationRun,oldRun);
-      assert.match(vm.errors[0].message,/변경/);
+      assert.match(vm.requestError.message,/변경/);
     }
     currentScope={...scope};
     await vm.create(); assert.equal(vm.result.created[0].key,'DL-99'); assert.equal(finished,1);

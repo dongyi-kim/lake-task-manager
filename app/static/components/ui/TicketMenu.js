@@ -10,6 +10,7 @@
 //
 // 권한은 Jira의 실제 응답으로 확인한다. 로컬 담당자/보고자 비교로 작업을 숨기지 않는다.
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import { statusLabel } from "../../lib/colors.js";
 import Avatar from "./Avatar.js";
 import NewChildDialog from "./NewChildDialog.js";
@@ -20,10 +21,10 @@ import { confirmDoneDespiteOpenSubs } from "../../lib/doneGuard.js";
 
 export default {
   name: "TicketMenu",
-  components: { Avatar, NewChildDialog, TransitionDialog, UserPickDialog, TicketActionDialog },
+  components: { RequestNotice, Avatar, NewChildDialog, TransitionDialog, UserPickDialog, TicketActionDialog },
   data() {
     return { open: false, x: 0, y: 0, key: "", info: null, err: "",
-             picked: null, pickUser: false, addChild: false, action: "", busy: "" };
+             picked: null, pickUser: false, addChild: false, action: "", busy: "", errorOperation: 'read' };
   },
   computed: {
     mayEdit() { return this.info?.mayEdit !== false; },
@@ -87,13 +88,14 @@ export default {
       this.x = Math.min(x, window.innerWidth - 250);
       this.y = Math.min(y, Math.max(8, window.innerHeight - 330));
       this.key = key; this.open = true; this.info = null; this.err = ""; this.busy = "";
+      this.errorOperation = 'read';
       this.pickUser = false; this.picked = null; this.addChild = false;
       this.fitMenu();
       // 메뉴에 필요한 것(요약·권한·전이)을 **한 번에** 받는다 — 왕복이 셋이면 prod 의 단일
       // 상류 큐에서 그만큼 늦고, 그 사이 메뉴가 반쯤 빈 채로 떠 있다.
       api.ticketMenu(key)
         .then((r) => { if (sequence === this._sequence) this.info = r || {}; })
-        .catch((e) => { if (sequence === this._sequence) { this.err = (e && e.message) || "불러오지 못했습니다."; this.info = {}; } })
+        .catch((e) => { if (sequence === this._sequence) { this.err = e; this.info = {}; } })
         .finally(() => { if (sequence === this._sequence) this.fitMenu(); });
     },
     changed(key = this.key) {
@@ -104,10 +106,10 @@ export default {
     onChildCreated() { this.addChild = false; this.changed(); },
     async run(what, fn) {
       const key = this.key, sequence = this._sequence;
-      this.busy = what; this.err = "";
+      this.busy = what; this.err = ""; this.errorOperation = 'write';
       try { await fn(key); if (sequence === this._sequence) this.open = false; this.changed(key); }
-      catch (e) { if (sequence === this._sequence) { this.open = true; this.err = (e && e.message) || "실패했습니다."; } }
-      finally { if (sequence === this._sequence) this.busy = ""; }
+      catch (e) { if (sequence === this._sequence) { this.open = true; this.err = e; } }
+      finally { if (sequence === this._sequence) { this.busy = ""; this.fitMenu(); } }
     },
     assignTo(id) { return this.run("assign", key => api.setAssignee(key, id)); },
     onPickUser(u) { this.pickUser = false; this.assignTo(u.id); },
@@ -186,7 +188,8 @@ export default {
           <em v-if="busy === 'copied'">복사됨</em>
         </button>
       </template>
-      <div v-if="err" class="tkm-err">{{ err }}</div>
+      <RequestNotice :error="err" :operation="errorOperation" context="티켓 메뉴"
+        :retry="errorOperation === 'read' ? () => openAt(x, y, key) : null" />
     </div>
 
     <UserPickDialog v-if="pickUser" :ticket="key" :current="assigneeId"

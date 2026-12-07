@@ -1,10 +1,12 @@
 import { api } from '../../lib/api.js';
+import RequestNotice from './RequestNotice.js';
 import { newMutationId } from '../../lib/mutationId.js';
 import { formDraft } from '../../lib/formDraft.js';
 import { pushToast } from '../../lib/toast.js';
 
 export default {
   name: 'TicketActionDialog',
+  components: { RequestNotice },
   props: { ticketKey: String, summary: String, action: String },
   emits: ['close', 'done'],
   mixins: [formDraft(function () { return 'ticket-action:' + this.action + ':' + this.ticketKey; },
@@ -59,7 +61,7 @@ export default {
         this.$emit('close');
         if (this.action === 'clone') window.dispatchEvent(new CustomEvent('lake-open-ticket', { detail: { key: result.key } }));
       } catch (error) {
-        this.err = error.message || String(error);
+        this.err = error;
         this.mayHaveCommitted = this.mayHaveCommitted || !!error.uncertain;
         if (!this.mayHaveCommitted && !error.needLogin && !error.authRecovered && !error.authRecoveryPending) {
           this.pendingPayload = null; this.createMutationId = '';
@@ -84,7 +86,7 @@ export default {
         <label><input type="checkbox" v-model="deleteSubtasks" :disabled="busy || !!pendingPayload">Sub-task도 함께 삭제</label>
         <p class="muted">Sub-task가 있으면 이 옵션을 선택해야 삭제할 수 있습니다. Epic에 연결된 일반 티켓은 삭제 범위에 포함되지 않습니다.</p>
       </template>
-      <div v-if="err || formDraftError" class="ticket-action-error" role="alert">{{ err || formDraftError }}</div>
+      <RequestNotice :error="err || formDraftError" operation="write" context="티켓 작업" :busy="busy" />
       <footer><span v-if="busy" role="status">{{ action === 'clone' ? '복제하고 있습니다…' : '삭제 결과를 확인하고 있습니다…' }}</span>
         <button ref="cancel" type="button" class="tb-btn" :disabled="busy" @click="close">취소</button>
         <button type="submit" class="tb-btn action-submit" :class="{danger: action === 'delete'}" :disabled="busy || !formDraftReady">

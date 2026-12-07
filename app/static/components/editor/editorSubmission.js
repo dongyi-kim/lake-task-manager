@@ -29,7 +29,7 @@ export const editorSubmissionMethods = {
       await this.finishSubmission();
       this.$emit("submitted");
     } catch (error) {
-      this.err = error.message || String(error);
+      this.err = error;
     } finally {
       this.busy = false;
       if (this._ed && !this._dead) this._ed.setEditable(!this.readOnly, false);

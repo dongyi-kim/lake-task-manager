@@ -9,6 +9,7 @@
 // 입력 방식은 티켓 정보와 같다 — 값이 그대로 보이고 누르면 같은 팝업(FieldEdit)이 열린다.
 // 필수(제목·우선순위·타입)는 비워 둔 채 연다. 기한/컴포넌트는 상위 것을 물려받는다.
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import Avatar from "./Avatar.js";
 import TypeBadge from "./TypeBadge.js";
 import FieldEdit from "./FieldEdit.js";
@@ -32,7 +33,7 @@ const DEFAULT_SUBTASK_TYPES = ["Sub-Task"];
 export default {
   name: "NewChildDialog",
   mixins: [formDraft(function () { return "create:child:" + (this.parent ? "parent:" + this.parent : this.pickKind || "task"); }, ["nc", "d", "resolved", "fixed", "voc", "descOpen", "createdKey", "createMutationId", "pendingCreatePayload"])],
-  components: { Avatar, TypeBadge, FieldEdit, PriIcon, CommentEditor },
+  components: { RequestNotice, Avatar, TypeBadge, FieldEdit, PriIcon, CommentEditor },
   props: {
     // ── 티켓 내부('＋')에서 열 때: 상위 상수 고정 ──
     parent: { type: String, default: "" },         // 부모 티켓 키(고정)
@@ -131,9 +132,9 @@ export default {
         p.then((items) => {
           if (token !== this.parentLookupSeq || this.pq !== q) return;
           this.plist = this._mergeParents(local, items || []);
-        }).catch(() => {
+        }).catch((error) => {
           if (token === this.parentLookupSeq) {
-            this.parentErr = "Jira 후보 목록을 불러오지 못했습니다. 없음·최근 항목은 계속 선택할 수 있습니다.";
+            this.parentErr = error;
           }
         })
           .finally(() => { if (token === this.parentLookupSeq) this.pbusy = false; });
@@ -300,7 +301,7 @@ export default {
           this.createMutationId = "";
           this.pendingCreatePayload = null;
         }
-        this.err = (e && e.message) || "만들지 못했습니다.";
+        this.err = e;
       } finally { this.busy = false; if (!this._formFinished) this.flushFormDraft().catch(() => {}); }
     },
   },
@@ -329,7 +330,7 @@ export default {
     <!-- 상위 후보(고르는 중) -->
     <div v-if="needPick" class="nk-cands nk-cands-tall">
       <div v-if="pbusy" class="muted nk-cand-empty">찾는 중…</div>
-      <div v-if="parentErr" class="nk-cand-error">{{ parentErr }}</div>
+      <RequestNotice :error="parentErr" context="상위 티켓 검색" :retry="() => searchParents(pq)" cached />
       <template v-for="c in plist" :key="c.key">
         <button v-if="c.special" type="button" class="nk-cand nk-cand-sp" @click="pickParent(c)">
           <span class="nk-sp-ic">⊘</span><b class="nk-sp-t">{{ c.label }}</b><span class="nk-cand-s">{{ c.desc }}</span>
@@ -422,7 +423,7 @@ export default {
     <div v-if="formDraftError" class="tkt-cmt-err" role="alert">{{ formDraftError }}<button @click="restoreFormDraft">다시 시도</button></div>
     <div v-if="createdKey" class="nk-hint">{{ createdKey }} 생성됨 · 남은 설명과 첨부를 저장합니다.</div>
     <div v-if="formDraftRestored" class="nk-hint">작성 중이던 초안을 복원했습니다.</div>
-    <div v-if="err" class="tkt-cmt-err">{{ err }}</div>
+    <RequestNotice :error="err" operation="write" context="티켓 생성" :busy="busy" />
     <div class="nk-f">
       <span class="nk-hint">{{ canCreate ? '상태는 워크플로의 첫 상태로 시작합니다.'
                                           : '제목 · 우선순위 · 타입을 정해야 만들 수 있습니다.' }}</span>

@@ -2,6 +2,7 @@
 // description 은 백엔드에서 **정화된 HTML**(app/htmlsafe.py) 이라 v-html 로 그대로 렌더(table/code/quote/panel/callout/img).
 // 코멘트 텍스트는 Vue 기본 이스케이프({{ }})로 안전 표시. Esc/백드롭/X 로 닫기.
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import { RequestPool } from "../../lib/requestPool.js";
 import { extOf } from "../../lib/filetype.js";
 import FieldEdit from "./FieldEdit.js";
@@ -39,7 +40,7 @@ import { pushToast } from "../../lib/toast.js";
 import { copyTicketLink } from "../../lib/ticketlink.js";
 import {
   DIALOG_PANEL_LABELS, DIALOG_PANEL_ORDER, panelStatus, panelsInState,
-  requestErrorText, setPanelStatus,
+  setPanelStatus,
 } from "../ticket/panelRecovery.js";
 
 
@@ -57,7 +58,7 @@ const enrichmentPool = new RequestPool(2, 32);
 const MAX_DISPLAY_COMMENTS = 100;
 export default {
   name: "TicketDialog",
-  components: { TypeBadge, Avatar, CommentEditor, CommentBody, TicketActionsButton, SettingsMenu, LinkPicker, FieldEdit, PriIcon,
+  components: { RequestNotice, TypeBadge, Avatar, CommentEditor, CommentBody, TicketActionsButton, SettingsMenu, LinkPicker, FieldEdit, PriIcon,
                 TransitionDialog, DueText, NewChildDialog },
   // mode: dialog(모달, 기본) | page(새 창 전용 단독 페이지 — 오버레이·닫기 없음)
   props: { keyId: { type: String, required: true },
@@ -66,7 +67,7 @@ export default {
   emits: ["close", "search", "toggle-theme"],
   data() { return { v: null, comments: null, ancestors: [], siblings: [], timeline: [], children: [], related: [], atts: [], docs: [],
                     commentStartAt: 0, commentTotal: null, commentNext: null, commentPaged: false,
-                    commentPageBusy: false, commentPageErr: "", commentPageTrail: [],
+                    commentPageBusy: false, commentPageErr: "", commentPageRetryAt: 0, commentPageTrail: [],
                     updateBaseline: null, updateOpenedAt: 0, updatesReady: false,
                     pdesc: null, pdescOpen: false, pdescErr: "",
                     composing: false, composeCollapsed: false, composePreview: "", composeHasDraft: false,
@@ -456,7 +457,7 @@ export default {
       const revision = api.cacheRevision(path);
       const fresh = () => requestId === this._req && key === this.keyId
         && commentsId === this._commentsReq && revision === api.cacheRevision(path);
-      this.commentPageBusy = true; this.commentPageErr = '';
+      this.commentPageBusy = true; this.commentPageErr = ''; this.commentPageRetryAt = startAt;
       try {
         const value = await api.ticketCommentsPage(key, startAt, controller.signal);
         if (!fresh()) return;
@@ -472,7 +473,7 @@ export default {
         this.commentNext = value.nextStartAt ?? null; this.commentPaged = true;
         this._updateCommentsEvidence = { fetchedAt: value.fetchedAt, complete: startAt === 0 && value.complete === true };
       } catch (error) {
-        if (!controller.signal.aborted && fresh()) this.commentPageErr = requestErrorText(error);
+        if (!controller.signal.aborted && fresh()) this.commentPageErr = error;
       } finally {
         if (this._commentPageAbort === controller) this.commentPageBusy = false;
       }
@@ -685,7 +686,7 @@ export default {
         if (name === "comments") this.$nextTick(() => this.acknowledgeDisplayedUpdates());
         return value;
       }).catch((error) => {
-        if (fresh()) this._setPanelState(name, "error", requestErrorText(error));
+        if (fresh()) this._setPanelState(name, "error", error);
         return null;
       });
     },
@@ -765,7 +766,7 @@ export default {
         this.descEdit = true;
         this.watchDesc();
       } catch (e) {
-        if (current()) this.descErr = e?.message || '최신 설명을 불러오지 못했습니다. 다시 시도해 주세요.';
+        if (current()) this.descErr = e;
       } finally {
         if (this.keyId === key && this._descEditId === editId) this.descPreparing = false;
       }
@@ -796,7 +797,7 @@ export default {
       this.stOpen = true; this.stErr = ""; this.stInfo = null;
       api.ticketMenu(this.keyId)
         .then((r) => { this.stInfo = r || {}; })
-        .catch((e) => { this.stErr = (e && e.message) || "불러오지 못했습니다."; this.stInfo = {}; });
+        .catch((e) => { this.stErr = e; this.stInfo = {}; });
     },
     /** 타임라인은 **보조 패널 하나만** 기다린다. 서버가 cold changelog를 저우선순위로 만드는 동안
      *  202 pending을 짧게 poll하고, 상한을 넘으면 이 패널에만 재시도 UI를 남긴다. */
@@ -817,7 +818,7 @@ export default {
           await new Promise((resolve) => setTimeout(resolve, TIMELINE_POLL_MS));
         }
       } catch (e) {
-        if (fresh()) this.timelineErr = (e && e.message) || "타임라인을 불러오지 못했습니다.";
+        if (fresh()) this.timelineErr = e;
       } finally {
         if (fresh()) this.timelineLoading = false;
       }
@@ -851,7 +852,7 @@ export default {
           await new Promise((resolve) => setTimeout(resolve, TIMELINE_POLL_MS));
         }
       } catch (e) {
-        if (fresh()) this.childTimelineErr = (e && e.message) || "하위 티켓 히스토리를 불러오지 못했습니다.";
+        if (fresh()) this.childTimelineErr = e;
       } finally {
         if (fresh()) this.childTimelineLoading = false;
       }
@@ -932,11 +933,11 @@ export default {
       }).catch((e) => {
         if (fresh()) {
           if (this.descEdit && this.v) {
-            this.descErr = e.message || '연결을 확인하고 있습니다. 작성 중인 내용은 보존했습니다.';
+            this.descErr = e;
             return;
           }
           if ([403, 404].includes(e?.status)) this.v = null;
-          this.err = e && e.message === "HTTP 404" ? "티켓을 찾을 수 없습니다: " + key : (e.message || "불러오기 실패");
+          this.err = e;
         }
       });
 
@@ -1066,7 +1067,7 @@ export default {
         this.sumEdit = false;
         this.onFieldSaved();
       } catch (e) {
-        if (current()) this.sumErr = (e && e.message) || "저장 실패";
+        if (current()) this.sumErr = e;
       } finally { if (current()) this.sumBusy = false; }
     },
     /** 본문 저장 — 에디터가 이미지 업로드까지 끝낸 HTML 을 준다. 실패는 **던져야** 에디터가
@@ -1081,7 +1082,6 @@ export default {
       } catch (e) {
         if (current()) {
           this.descBusy = false;
-          this.descErr = (e && e.message) || "저장 실패";
         }
         throw e;
       }
@@ -1111,7 +1111,7 @@ export default {
       if (!await confirmBox(a.filename + " 을(를) 삭제할까요?", { okLabel: "삭제", danger: true })) return;
       this.upErr = "";
       try { await api.attachmentDelete(this.tk, a.id); }
-      catch (e) { this.upErr = "삭제 실패: " + ((e && e.message) || e); }
+      catch (e) { this.upErr = e; }
       this.reloadSide();
     },
     async delDoc(d) {
@@ -1119,7 +1119,7 @@ export default {
                             { okLabel: "떼기", danger: true })) return;
       this.docErr = "";
       try { await api.documentDelete(this.tk, d.linkId); }
-      catch (e) { this.docErr = "떼지 못했습니다: " + ((e && e.message) || e); }
+      catch (e) { this.docErr = e; }
       this.reloadDocs();
     },
     reloadAttachments() {
@@ -1134,7 +1134,7 @@ export default {
         await api.linkAdd(this.tk, sel);
         this.relPick = false;
         await this.reloadRelated();
-      } catch (e) { this.linkErr = "링크 실패: " + ((e && e.message) || e); }
+      } catch (e) { this.linkErr = e; }
       finally { this.linkBusy = false; }
     },
     reloadRelated() {
@@ -1151,7 +1151,7 @@ export default {
         await api.documentAdd(this.tk, { url: sel.url, title });
         this.docPick = false;
         await this.reloadDocs();
-      } catch (e) { this.docErr = "첨부 실패: " + ((e && e.message) || e); }
+      } catch (e) { this.docErr = e; }
       finally { this.docBusy = false; }
     },
     reloadDocs() {
@@ -1235,7 +1235,7 @@ export default {
         const src = await api.commentSource(this.tk, c.id);
         this.editInitial = (src && src.html) || "";
         this.editingId = c.id;
-      } catch (e) { this.editErr = "댓글 원본을 불러오지 못했습니다."; }
+      } catch (e) { this.editErr = e; }
     },
     cancelEdit() { this.editingId = null; this.editInitial = ""; },
     submitEdit(c, md) { return api.commentUpdate(this.tk, c.id, md); },
@@ -1245,7 +1245,7 @@ export default {
       // 자동 거절한다). 크롬에서만 되던 이유가 이것이었다.
       if (!await confirmBox("이 댓글을 삭제할까요?", { okLabel: "삭제", danger: true })) return;
       try { await api.commentDelete(this.tk, c.id); await this.reloadComments(); }
-      catch (e) { window.alert("삭제 실패: " + ((e && e.message) || e)); }
+      catch (e) { this.editErr = e; }
     },
     // 상위 티켓 설명 — 기존 /api/ticket 응답을 그대로 재사용(정화된 HTML + 프론트 memo 캐시)
     async toggleParentDesc() {
@@ -1255,7 +1255,7 @@ export default {
       try {
         const d = await api.ticket(pk);
         if (this.parentOf && this.parentOf.key === pk) this.pdesc = d;
-      } catch (e) { this.pdescErr = (e && e.message) || "불러오기 실패"; }
+      } catch (e) { this.pdescErr = e; }
     },
     // 타임라인 한 줄 문구 — 중요 이벤트만 오므로 종류별로 짧게 표현
     // 우선순위 등급 — 사내 체계는 P0-Blocker … P4-Trivial, 그리고 Unclassified.
@@ -1501,7 +1501,6 @@ export default {
                      @keydown.enter.prevent="saveSum" @keydown.esc.prevent="cancelSumEdit" @click.stop />
               <button class="tb-sumedit ok" @click.stop="saveSum" :disabled="sumBusy" :title="sumBusy ? '저장 중' : '저장 (Enter)'">{{ sumBusy ? '…' : '✓' }}</button>
               <button class="tb-sumedit" @click.stop="cancelSumEdit" :disabled="sumBusy" title="취소 (Esc)">✕</button>
-              <span v-if="sumErr" class="tb-sum-err">{{ sumErr }}</span>
             </template>
           </span>
           <span class="tb-actions">
@@ -1650,11 +1649,12 @@ export default {
           </aside>
 
           <div class="tkt-main">
-          <div v-if="err" class="tkt-err">{{ err }}</div>
+          <RequestNotice :error="err" context="티켓 조회" :retry="() => load(true)" :cached="!!v" />
+          <RequestNotice :error="sumErr" context="제목 저장" operation="write" :busy="sumBusy" />
           <!-- ★ 응답 전에도 **레이아웃(구조)을 먼저** 그린다 — 값 자리만 스켈레톤(깜빡이는 회색 줄).
                본문(v) 이 오면 아래 실제 내용으로 교체된다. 전엔 스피너 하나가 전체를 대신해 화면이
                '텅 빈 채 기다렸다 통째로 뜨는' 느낌이었다. -->
-          <template v-else-if="!v">
+          <template v-if="!v && !err">
             <div class="tkt-sec-t first">티켓 정보</div>
             <div class="tkt-meta">
               <div v-for="(kk, n) in ['상태','우선순위','담당자','보고자','작업 기한','컴포넌트','소속 Epic','라벨']"
@@ -1672,12 +1672,9 @@ export default {
             </div>
           </template>
 
-          <template v-else>
-          <div v-if="failedAuxPanels.length" class="tkt-cmt-err">
-            일부 부가정보를 불러오지 못했습니다.
-            <button v-for="name in failedAuxPanels" :key="'retry-' + name" type="button" class="tkt-cmt-act"
-                    @click="retryPanel(name)">{{ panelLabel(name) }} 재시도</button>
-          </div>
+          <template v-else-if="v">
+          <RequestNotice v-for="name in failedAuxPanels" :key="'retry-' + name" :error="panelError(name)"
+            :context="panelLabel(name)" :retry="() => retryPanel(name)" :retry-label="panelLabel(name) + ' 다시 불러오기'" />
           <!-- 티켓 제목은 타이틀바가 담당한다. 이 자리는 아래 메타 영역의 헤딩 -->
           <div class="tkt-sec-t first">티켓 정보</div>
 
@@ -1700,7 +1697,7 @@ export default {
                     <div v-if="!stList.length" class="fe-none">가능한 전이가 없습니다.</div>
                   </template>
                 </template>
-                <div v-if="stErr" class="fe-err">{{ stErr }}</div>
+                <RequestNotice :error="stErr" context="상태 변경 정보" :retry="openStatus" />
               </span>
               <span v-if="stOpen" class="fe-back" @click.stop="stOpen = false"></span>
             </span></div>
@@ -1767,7 +1764,7 @@ export default {
               <span class="pdesc-k">{{ parentOf.key }}</span>
             </button>
             <div v-if="pdescOpen" class="pdesc-body">
-              <div v-if="pdescErr" class="muted">상위 설명을 불러오지 못했습니다: {{ pdescErr }}</div>
+              <RequestNotice v-if="pdescErr" :error="pdescErr" context="상위 티켓 설명" :retry="() => { pdescOpen = false; return toggleParentDesc(); }" />
               <div v-else-if="!pdesc" class="loading">불러오는 중…</div>
               <div v-else-if="largeDescription(pdesc)" class="tkt-desc-box muted">
                 상위 티켓의 설명이 커서 여기서는 펼치지 않습니다.
@@ -1785,9 +1782,7 @@ export default {
           <div v-if="descPreparing" class="muted tkt-desc-preparing" role="status">
             최신 설명을 불러오는 중… <button class="cmt-ed-btn ghost" @click="cancelDescEdit">취소</button>
           </div>
-          <div v-else-if="descErr && !descEdit" class="tkt-cmt-err" role="alert">
-            {{ descErr }} <button class="cmt-ed-btn ghost" @click="startDescEdit">다시 시도</button>
-          </div>
+          <RequestNotice v-else-if="descErr && !descEdit" :error="descErr" context="설명 편집 준비" :retry="startDescEdit" />
           <div v-if="descEdit" class="tkt-desc-edit">
             <div class="tkt-sec-t">설명 편집</div>
             <!-- 편집을 시작한 뒤 **남이 본문을 바꿨다.** 자동으로 합치지 않는다 — 두 글을 기계가
@@ -1803,7 +1798,7 @@ export default {
                            sections kind="description"
                            :submit-fn="saveDesc" @cancel="cancelDescEdit" />
             <div class="tkt-desc-edit-f">
-              <span v-if="descErr" class="tkt-cmt-err">{{ descErr }}</span>
+              <RequestNotice :error="descErr" context="설명 저장" operation="write" :busy="descBusy" />
               <button class="cmt-ed-btn ghost" @click="$refs.ded && $refs.ded.discardDraft()">초안 삭제</button>
               <button class="cmt-ed-btn ghost" @click="cancelDescEdit">취소</button>
               <button class="cmt-ed-btn primary" :disabled="descBusy"
@@ -1929,7 +1924,7 @@ export default {
                 <button class="add-b" title="파일 첨부" :disabled="uploading" @click="$refs.file.click()">＋</button>
                 <input ref="file" type="file" multiple hidden @change="onFilePick">
               </div>
-              <div v-if="upErr" class="tkt-cmt-err">{{ upErr }}</div>
+              <RequestNotice :error="upErr" context="첨부 파일 변경" operation="write" />
               <div v-if="uploading" class="tkt-uping">
                 <span class="spinner" aria-hidden="true"></span>
                 <span v-if="upNow">첨부 올리는 중 {{ upNow.i }}/{{ upNow.n }} — {{ upNow.name }}
@@ -2004,10 +1999,8 @@ export default {
                         @click="cmtSort = 'old'" title="오래된 댓글이 위로">오래된순</button>
               </span>
             </div>
-            <div v-if="panelError('comments')" class="tkt-cmt-err">
-              코멘트를 불러오지 못했습니다: {{ panelError('comments') }}
-              <button type="button" class="tkt-cmt-act" @click="retryPanel('comments')">재시도</button>
-            </div>
+            <RequestNotice v-if="panelError('comments')" :error="panelError('comments')" context="댓글"
+              :retry="() => retryPanel('comments')" :cached="!!comments?.length" />
             <div v-else-if="!comments" class="loading">코멘트 불러오는 중…</div>
             <template v-else>
               <div v-if="!comments.length" class="muted">코멘트가 없습니다.</div>
@@ -2040,8 +2033,8 @@ export default {
                         @click="loadCommentPage(commentNext)">{{ commentPageBusy ? '불러오는 중…' : '다음 댓글 페이지' }}</button>
               </div>
               <div v-if="commentPaged" class="muted mini">현재 페이지의 댓글을 표시합니다. 페이지별 조회만으로는 전체 읽음으로 처리하지 않습니다.</div>
-              <div v-if="commentPageErr" class="tkt-cmt-err">{{ commentPageErr }}</div>
-              <div v-if="editErr" class="tkt-cmt-err">{{ editErr }}</div>
+              <RequestNotice :error="commentPageErr" context="댓글 페이지" :retry="() => loadCommentPage(commentPageRetryAt)" :busy="commentPageBusy" />
+              <RequestNotice :error="editErr" context="댓글 작업" operation="write" />
             </template>
           </template>
           </div><!-- /.tkt-main -->
@@ -2106,7 +2099,7 @@ export default {
                   : childTimelineLoaded && showChildTimeline ? '하위 티켓 히스토리 숨기기'
                   : '하위 티켓 히스토리도 보기' }}</span>
               </button>
-              <p v-if="childTimelineErr" class="tl-child-error">{{ childTimelineErr }}</p>
+              <RequestNotice :error="childTimelineErr" context="하위 티켓 히스토리" :retry="toggleChildTimeline" />
             </div>
             <div v-else-if="timelineLoading" class="sec sec-history">
               <div class="tkt-mlabel sf-gap">타임라인</div>
@@ -2114,8 +2107,7 @@ export default {
             </div>
             <div v-else-if="timelineErr" class="sec sec-history tl-error">
               <div class="tkt-mlabel sf-gap">타임라인</div>
-              <p>{{ timelineErr }}</p>
-              <button type="button" @click="retryTimeline">다시 시도</button>
+              <RequestNotice :error="timelineErr" context="히스토리" :retry="retryTimeline" />
             </div>
           </aside>
         </div><!-- /.tkt-cols -->

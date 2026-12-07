@@ -4,6 +4,7 @@
 // (이 Epic 에 함께 넣을 Task 를 검색해 다중선택). 제출: Epic 생성 → 선택 Task 에 Epic Link 설정 →
 // (설명 있으면) 생성된 키로 이미지 업로드 + 설명 저장.
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import Avatar from "./Avatar.js";
 import TypeBadge from "./TypeBadge.js";
 import FieldEdit from "./FieldEdit.js";
@@ -18,7 +19,7 @@ import { formDraft } from "../../lib/formDraft.js";
 export default {
   name: "EpicCreateDialog",
   mixins: [formDraft(function () { return "create:epic"; }, ["ep", "selected", "pickOpen", "descOpen", "createdKey", "createMutationId", "pendingCreatePayload"])],
-  components: { Avatar, TypeBadge, FieldEdit, PriIcon, CommentEditor },
+  components: { RequestNotice, Avatar, TypeBadge, FieldEdit, PriIcon, CommentEditor },
   emits: ["close", "created"],
   data() {
     return {
@@ -145,7 +146,7 @@ export default {
           this.createMutationId = "";
           this.pendingCreatePayload = null;
         }
-        this.err = (e && e.message) || "만들지 못했습니다.";
+        this.err = e;
       } finally { this.busy = false; if (!this._formFinished) this.flushFormDraft().catch(() => {}); }
     },
   },
@@ -243,7 +244,7 @@ export default {
     <div v-if="formDraftError" class="tkt-cmt-err" role="alert">{{ formDraftError }}<button @click="restoreFormDraft">다시 시도</button></div>
     <div v-if="createdKey" class="nk-hint">{{ createdKey }} 생성됨 · 남은 설명과 첨부를 저장합니다.</div>
     <div v-if="formDraftRestored" class="nk-hint">작성 중이던 초안을 복원했습니다.</div>
-    <div v-if="err" class="tkt-cmt-err">{{ err }}</div>
+    <RequestNotice :error="err" operation="write" context="Epic 생성" :busy="busy" />
     <div class="nk-f">
       <span class="nk-hint">{{ canCreate ? (selected.length ? selected.length + '개 Task 를 함께 담습니다.' : 'Task 는 나중에 담아도 됩니다.') : '제목을 입력하세요.' }}</span>
       <button class="cmt-ed-btn ghost" :disabled="busy || !!createMutationId" @click="discardFormDraft">초안 삭제</button>

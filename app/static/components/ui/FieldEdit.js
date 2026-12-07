@@ -8,6 +8,7 @@
 // 아이콘이 늘어나면 화면이 도구 모음처럼 보이고, 정작 '지금 무엇이 담겨 있나' 가 안 읽힌다.
 // 대신 마우스를 올리면 배경이 들어와 "여기 누를 수 있다" 를 알린다.
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import Avatar from "./Avatar.js";
 import PriIcon, { priRankOf } from "./PriIcon.js";
 import TypeBadge from "./TypeBadge.js";
@@ -18,7 +19,6 @@ import {
   fieldObjectSnapshot, fieldStringSnapshot, recentEpicOptions,
   rememberFieldOption,
 } from "../../lib/optionRepository.js";
-import { pushToast } from "../../lib/toast.js";
 
 const KO = {
   priority: "우선순위", assignee: "담당자", reporter: "보고자",
@@ -28,7 +28,7 @@ const KO = {
 
 export default {
   name: "FieldEdit",
-  components: { Avatar, PriIcon, TypeBadge },
+  components: { RequestNotice, Avatar, PriIcon, TypeBadge },
   props: {
     ticket: { type: String, required: true },
     field: { type: String, required: true },      // priority | assignee | reporter | duedate | labels | components
@@ -45,7 +45,7 @@ export default {
   },
   emits: ["saved", "pick"],
   data() {
-    return { open: false, busy: false, err: "", q: "", opts: [], hi: 0, lookupSeq: 0,
+    return { open: false, busy: false, err: "", saveError: null, q: "", opts: [], hi: 0, lookupSeq: 0,
              draft: null, who: [], dateDraft: "",   // 날짜 텍스트 입력(자동 YYYY-MM-DD 포맷)
              // 팝업을 body 로 teleport 해 fixed 로 띄운다 — 안 그러면 스크롤되는 다이얼로그
              // (overflow:auto) 안에 갇혀 긴 목록이 잘린다. popStyle 은 트리거 기준 위치.
@@ -268,9 +268,9 @@ export default {
         this.close();
         return;
       }
-      this.busy = true; this.err = "";
+      this.busy = true; this.err = ""; this.saveError = null;
       // 선택은 요청 완료와 무관하게 즉시 끝낸다. 특히 '없음'을 누른 뒤 800ms 이상 팝업과
-      // backdrop에 갇혀 있으면 사용자는 클릭 실패로 느낀다. 실패는 전역 toast로 되돌려 알린다.
+      // backdrop에 갇혀 있으면 사용자는 클릭 실패로 느낀다. 실패는 해당 필드에 계속 표시한다.
       this.close();
       const body = {};
       body[this.field === "duedate" ? "duedate" : this.field] = v;
@@ -279,9 +279,7 @@ export default {
         if (r && r.ok === false) throw new Error(r.error || "저장 실패");
         this.$emit("saved");
       } catch (e) {
-        pushToast({ kind: "error", title: this.label + " 저장 실패",
-                    message: (e && e.message) || "저장 실패", timeout: 6000,
-                    key: "field-save:" + this.ticket + ":" + this.field });
+        this.saveError = e;
       } finally { this.busy = false; }
     },
     saveMulti() {
@@ -335,6 +333,7 @@ export default {
     <button v-if="editable" ref="fev" class="fe-v" :class="{ on: open }" @click.stop="start"
             :title="label + ' 수정'"><slot>{{ display || value || '—' }}</slot></button>
     <span v-else class="fe-ro" :title="roHint"><slot>{{ display || value || '—' }}</slot></span>
+    <RequestNotice :error="saveError" :context="label + ' 저장'" operation="write" />
 
     <Teleport to="body">
     <span v-if="open" ref="pop" class="fe-pop fe-pop-fixed" :class="{ wide: isEpic, users: isUser }"

@@ -196,9 +196,8 @@ const COMMENT_EDITOR_TEMPLATE = `
       <div v-if="!maximized" class="cmt-ed-grip" :class="{ on: resizing }"
            @pointerdown="startResize" @dblclick="resetHeight"
            title="끌어서 높이 조절 · 더블클릭하면 기본 높이"><i></i></div>
-      <div v-if="hideFooter && err" class="cmt-ed-msg solo">{{ err }}</div>
+      <RequestNotice :error="err" context="본문 저장" operation="write" :service="kind === 'confluence' ? 'confluence' : 'jira'" :busy="busy" />
       <div v-if="!hideFooter" class="cmt-ed-bar">
-        <span v-if="err" class="cmt-ed-msg">{{ err }}</span>
         <button class="cmt-ed-btn ghost" :disabled="busy" @click="discardDraft">초안 삭제</button>
         <button class="cmt-ed-btn ghost" :disabled="busy" @click="cancelEditing">취소</button>
         <button class="cmt-ed-btn primary" :disabled="busy || !ready || draftConflict" @click="submit">

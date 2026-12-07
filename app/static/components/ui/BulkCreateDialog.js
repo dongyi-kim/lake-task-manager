@@ -14,6 +14,7 @@
 //
 // 규칙·예제·프롬프트는 lib/bulkSchema.js 단일 소스. 서버 검증기는 app/domain/bulk.py.
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import { copyText } from "../../lib/ticketlink.js";
 import { pushToast } from "../../lib/toast.js";
 import { fromBackdrop } from "../../lib/backdrop.js";
@@ -62,14 +63,14 @@ export default {
     }, function() {
       return !!this.creationRun?.chunks.some(chunk => chunk.attempted) && !bulkRunResult(this.creationRun).ok;
     })],
-  components: { JsonEditor, TypeBadge, PriIcon, Avatar, DueText },
+  components: { RequestNotice, JsonEditor, TypeBadge, PriIcon, Avatar, DueText },
   props: { mode: { type: String, required: true } },     // 'task' | 'subtask'
   emits: ["close", "done"],
   data() {
     return {
       step: "input",          // input | preview (결과도 preview 에서 보인다)
       src: "",
-      errors: [], warnings: [], errOpen: true,
+      errors: [], warnings: [], errOpen: true, requestError: null, requestOperation: 'read',
       checking: false, busy: false, draftRetrying: false, unboundCloseRequested: false, discardingRun: false,
       items: [],              // 검증 통과한 항목
       opts: { types: [], priorities: [], components: [] },   // 프롬프트에 박을 실제 선택지
@@ -310,7 +311,7 @@ export default {
     /** 1차(스키마) → 2차(서버 실값). 둘 다 통과해야 미리보기로 넘어간다. */
     async check() {
       if (this.checking) return;
-      this.errors = []; this.warnings = [];
+      this.errors = []; this.warnings = []; this.requestError = null; this.requestOperation = 'read';
       const r = validateBulk(this.src, this.mode);
       if (!r.ok) { this.errors = r.errors; this.warnings = r.warnings; this.errOpen = true; return; }
       this.warnings = r.warnings;
@@ -323,7 +324,7 @@ export default {
         this.step = "preview";
         this.loadRefs();                 // 상위 티켓을 실제로 받아 뱃지를 채운다(= 존재 검수)
       } catch (e) {
-        this.errors = [{ index: null, field: null, message: (e && e.message) || "검증에 실패했습니다." }];
+        this.requestError = e;
         this.errOpen = true;
       } finally { this.checking = false; }
     },
@@ -392,7 +393,7 @@ export default {
         if (result.ok) await this.finishFormDraft(true);
       } catch (error) {
         if (this.creationRun) this.showRunResult(bulkRunResult(this.creationRun));
-        this.errors = [{ index: null, field: null, message: error.message || String(error) }];
+        this.requestError = error; this.requestOperation = 'write';
       } finally { this.busy = false; }
     },
     showRunResult(result) {
@@ -583,6 +584,8 @@ export default {
           <button v-if="unboundCloseRequested" class="cmt-ed-btn" @click="discardUnboundAndClose">입력 버리고 닫기</button>
         </template>
       </div>
+      <RequestNotice :error="requestError" :operation="requestOperation" context="일괄 생성" :busy="checking || busy"
+        :retry="requestOperation === 'read' ? check : null" />
       <div v-if="errors.length || warnings.length" class="blk-errs" :class="{ folded: !errOpen }">
         <button class="blk-errs-h" @click="errOpen = !errOpen">
           <span class="chev" :class="{ open: errOpen }">▸</span>
