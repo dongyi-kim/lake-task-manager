@@ -14,13 +14,14 @@ const POLL_MS = 8000;
 
 export default {
   name: "StatusBanner",
+  props: { suppressed: Boolean },
   data() { return { mode: "ok", lastSyncAt: null, hidden: false }; },
   computed: {
-    show() { return !this.hidden && ["offline", "authenticating", "degraded"].includes(this.mode); },
+    show() { return !this.suppressed && !this.hidden && ["offline", "authenticating", "degraded"].includes(this.mode); },
     label() { return this.mode === "offline" ? "오프라인" : (this.mode === "degraded" ? "Jira 응답 지연" : "Jira 연결 확인"); },
     detail() {
       return this.mode === "offline"
-        ? "사내망에 연결되지 않았습니다. 연결되면 자동으로 최신 데이터를 받아옵니다."
+        ? "연결 상태를 확인하고 있습니다. 저장된 내용은 계속 볼 수 있고, 연결되면 자동으로 갱신합니다."
         : (this.mode === "degraded"
           ? "앱은 정상 실행 중입니다. 저장된 데이터를 계속 볼 수 있고 잠시 후 자동 재시도합니다."
           : "백그라운드에서 연결을 확인합니다. 로컬 설정과 초안은 계속 사용할 수 있습니다.");
@@ -48,7 +49,7 @@ export default {
   },
   methods: {
     tick() {
-      api.raw("/api/status").then((s) => {
+      return api.raw("/api/status").then((s) => {
         if (!s) return;
         // The central API store baselines the first token and refreshes views on later writes.
         if (s.ticketRevision) api.ticketRevisionUpdated(s.ticketRevision);
@@ -73,6 +74,7 @@ export default {
     <b>{{ label }}</b>
     <span class="stb-stale">지금 보는 데이터는 최신이 아닙니다 · {{ since }}</span>
     <span class="stb-hint">{{ detail }}</span>
+    <button class="login-btn" type="button" @click="tick">연결 다시 확인</button>
     <button class="stb-x" @click="hidden = true" title="이 알림 닫기">×</button>
   </div>
   </div>`,

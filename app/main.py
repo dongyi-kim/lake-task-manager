@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 from functools import partial
+from typing import Literal
 
 import anyio
 
@@ -1196,8 +1197,13 @@ def api_login():
 
 
 @app.post("/api/login")
-async def api_login_route():
-    return api_login()
+async def api_login_route(service: Literal['jira', 'confluence', 'bitbucket'] = 'jira'):
+    return request_service_login(service)
+
+
+@app.get("/api/login")
+async def api_login_status_route(service: Literal['jira', 'confluence', 'bitbucket'] = 'jira'):
+    return login_request_status(service)
 
 
 def _may_edit(key: str) -> bool:

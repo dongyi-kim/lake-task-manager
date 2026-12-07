@@ -27,7 +27,7 @@ _CANCEL = re.compile(r"/api/tracking/runs/[^/]+/cancel/?$")
 _TRACKING_STATUS = re.compile(r"/api/tracking/runs/[^/]+/status/?$")
 _DIAGNOSTICS = re.compile(r"/api/app/diagnostics(?:/[A-Za-z0-9.-]+/download)?/?$")
 _LIGHTWEIGHT = {("GET", "/api/health/live"), ("POST", "/api/app/open"), ("POST", "/api/app/quit"),
-                ("POST", "/api/app/update-restart"), ("POST", "/api/login"),
+                ("POST", "/api/app/update-restart"), ("POST", "/api/login"), ("GET", "/api/login"),
                 ("GET", "/api/status"), ("GET", "/api/update"), ("GET", "/api/app/rev")}
 
 

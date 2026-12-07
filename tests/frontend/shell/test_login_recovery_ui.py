@@ -90,6 +90,37 @@ def _evidence(page, name):
         page.screenshot(path=str(target / name), full_page=False)
 
 
+def test_service_login_notice_uses_confluence_and_preserves_draft_until_manual_read(login_ui):
+    page, _state, calls, _held, expect = login_ui
+    posts = []
+    def confluence(route):
+        if route.request.method == 'POST':
+            posts.append(route.request.url)
+            route.fulfill(json={'ok': True, 'pending': True, 'attemptId': 99, 'state': 'running'})
+        else:
+            route.fulfill(json={'service': 'confluence', 'attemptId': 99, 'state': 'completed', 'succeeded': True})
+    page.route('**/api/login?service=confluence', confluence)
+    page.evaluate("""async () => {
+      const {createApp}=await import('/vendor/vue.esm-browser.prod.js');
+      const {default:Notice}=await import('/components/ui/RequestNotice.js');
+      const el=document.createElement('div');el.className='cf-test';document.body.append(el);
+      window.reads=0;
+      createApp(Notice,{error:{status:401,service:'confluence'},retry:()=>{reads++;}}).mount(el);
+    }""")
+    notice = page.locator('.cf-test .request-notice')
+    notice.get_by_role('button', name='Confluence 로그인').click()
+    expect(page.locator('.login-notice')).to_contain_text('Confluence 연결')
+    assert posts and len(posts) == 1
+    page.clock.fast_forward(2100)
+    expect(page.locator('.login-notice')).to_have_count(0)
+    expect(notice).to_have_attribute('data-kind', 'auth-recovered')
+    assert page.evaluate('reads') == 0
+    notice.get_by_role('button', name='다시 불러오기', exact=True).click()
+    assert page.evaluate('reads') == 1
+    expect(page.get_by_label('작성 중인 내용')).to_have_value('초안 유지')
+    assert '/api/login' not in calls
+
+
 def test_cancelled_login_reenables_retry_and_old_status_cannot_finish_new_attempt(login_ui, static_server):
     page, state, calls, held, expect = login_ui
     assert page.url == static_server + "/" and "로그인 복구" in page.title()

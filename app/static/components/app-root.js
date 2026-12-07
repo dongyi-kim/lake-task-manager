@@ -13,7 +13,6 @@ import FloatingRefresh from "./ui/FloatingRefresh.js";
 import AddTicketFab from "./ui/AddTicketFab.js";
 import FormulaCallout from "./ui/FormulaCallout.js";
 import LoginOverlay from "./ui/LoginOverlay.js";
-import StatusBanner from "./ui/StatusBanner.js";
 import ToastStack from "./ui/ToastStack.js";
 import ClipboardTicketPrompt from "./ui/ClipboardTicketPrompt.js";
 import TicketMenu from "./ui/TicketMenu.js";
@@ -57,7 +56,7 @@ function ticketOf() {
 
 export default {
   name: "AppRoot",
-  components: { FormulaCallout, LoginOverlay, StatusBanner, ToastStack, ClipboardTicketPrompt, TicketMenu, TicketDialog, TransitionDialog, SearchOverlay, SettingsMenu, FloatingRefresh, AddTicketFab, GuideSpot },
+  components: { FormulaCallout, LoginOverlay, ToastStack, ClipboardTicketPrompt, TicketMenu, TicketDialog, TransitionDialog, SearchOverlay, SettingsMenu, FloatingRefresh, AddTicketFab, GuideSpot },
   // Health reads local configuration; Jira authentication never gates local navigation/drafts.
   data() { return { route: currentRoute(), theme: document.documentElement.getAttribute("data-theme") || "light",
                     ready: false, needLogin: false, ticketKey: null, searchOpen: false, clipboardJiraBase: "",
@@ -248,7 +247,6 @@ export default {
           <SettingsMenu :theme="theme" @toggle-theme="toggleTheme" />
         </div>
       </header>
-      <StatusBanner v-if="ready" />
       <div v-if="!ready" class="loading page">인증 확인 중…</div>
       <!-- Jira 세션은 개별 데이터 요청에서 처리한다. 로컬 화면과 초안은 항상 열린다. -->
       <TicketDialog v-else-if="pageTicket" :key="pageTicket"
@@ -261,7 +259,7 @@ export default {
         <FloatingRefresh v-if="route !== 'devtools' && route !== 'confluence' && route !== 'tracking'" />
       </template>
       <TicketMenu />
-      <LoginOverlay />
+      <LoginOverlay :ready="ready" />
       <!-- 우하단 알림 스택 — 인증·다운로드 등 주요 알림이 쌓였다 사라진다(항상 존재) -->
       <ToastStack />
       <ClipboardTicketPrompt v-if="ready && !needLogin" :jira-base="clipboardJiraBase"

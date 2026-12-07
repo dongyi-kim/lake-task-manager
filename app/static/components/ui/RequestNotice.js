@@ -13,9 +13,27 @@ export default {
     cached: Boolean,
     busy: Boolean,
   },
-  data() { return { working: false, actionError: null, copyMessage: '', actionKind: '' }; },
+  data() { return { working: false, actionError: null, copyMessage: '', actionKind: '', authRestored: false }; },
+  mounted() {
+    this._authRestored = event => {
+      if ((event.detail?.service || 'jira') === this.failure?.service) this.authRestored = true;
+    };
+    window.addEventListener('auth-ok', this._authRestored);
+    window.addEventListener('service-auth-ok', this._authRestored);
+  },
+  unmounted() {
+    window.removeEventListener('auth-ok', this._authRestored);
+    window.removeEventListener('service-auth-ok', this._authRestored);
+  },
   computed: {
-    failure() { return requestFailure(this.actionError || this.error, this); },
+    failure() {
+      const failure = requestFailure(this.actionError || this.error, this);
+      if (!this.authRestored || !failure) return failure;
+      if (!['auth', 'auth-pending'].includes(failure.kind)) return {...failure, needsLogin: false};
+      return { ...failure, kind: 'auth-recovered', title: '로그인 연결을 복구했습니다', needsLogin: false,
+        canRetry: this.operation === 'read', detail: this.operation === 'read'
+          ? '이 내용만 다시 불러올 수 있습니다.' : '입력한 내용을 확인한 뒤 원래 제출 버튼으로 계속 진행해 주세요.' };
+    },
     disabled() { return this.busy || this.working; },
     showRetry() { return !!(this.failure?.canRetry && typeof this.retry === 'function'); },
     showCheck() { return !!(this.check && (this.failure?.uncertain || this.failure?.kind === 'partial')); },
@@ -27,7 +45,7 @@ export default {
     progressText() { return this.actionKind === 'check' ? '처리 결과를 확인하고 있습니다…' : '요청한 내용을 다시 불러오고 있습니다…'; },
   },
   watch: {
-    error() { this.actionError = null; this.copyMessage = ''; },
+    error() { this.actionError = null; this.copyMessage = ''; this.authRestored = false; },
   },
   methods: {
     async runAction(callback, kind = 'retry') {
@@ -56,7 +74,7 @@ export default {
       :role="disabled || failure.kind === 'auth-pending' ? 'status' : 'alert'" :aria-busy="disabled">
     <span class="request-notice-icon" aria-hidden="true">!</span>
     <div class="request-notice-body">
-      <strong class="request-notice-title">{{ failure.title }}</strong>
+      <strong class="request-notice-title">{{ context ? context + ' · ' : '' }}{{ failure.title }}</strong>
       <p>{{ disabled ? progressText : failure.detail }}</p>
       <p v-if="cached" class="request-notice-cached">이전에 불러온 내용을 계속 표시하고 있습니다.</p>
       <div v-if="showRetry || showCheck || failure.needsLogin" class="request-notice-actions">
