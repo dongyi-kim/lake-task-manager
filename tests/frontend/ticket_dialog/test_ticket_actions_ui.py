@@ -39,7 +39,7 @@ def test_clone_options_and_uncertain_retry_keep_the_same_request(updates_dialog,
     dialog.get_by_label('새 티켓 제목').fill('검토한 복제 제목')
     dialog.get_by_label('하위 티켓도 복제').check()
     dialog.get_by_role('button', name='복제', exact=True).click()
-    expect(dialog.get_by_text('응답 확인 중', exact=True)).to_be_visible()
+    expect(dialog.locator('.request-notice[data-kind=uncertain]')).to_be_visible()
     expect(dialog.get_by_label('새 티켓 제목')).to_be_disabled()
     dialog.get_by_role('button', name='같은 요청으로 다시 확인', exact=True).click()
     expect(dialog).to_have_count(0)
@@ -153,7 +153,7 @@ def test_partial_clone_keeps_identity_after_a_later_definite_rejection(updates_d
     dialog = page.locator('.ticket-action-dialog')
     dialog.get_by_role('button', name='복제', exact=True).click()
     dialog.get_by_role('button', name='같은 요청으로 다시 확인', exact=True).click()
-    expect(dialog.get_by_text('다시 확인할 수 없습니다', exact=True)).to_be_visible()
+    expect(dialog.locator('.request-notice[data-kind=validation]')).to_contain_text('다시 확인할 수 없습니다')
     expect(dialog.get_by_label('새 티켓 제목')).to_be_disabled()
     expect(dialog.get_by_role('button', name='같은 요청으로 다시 확인', exact=True)).to_be_visible()
     assert len(requests) == 2 and requests[0] == requests[1]

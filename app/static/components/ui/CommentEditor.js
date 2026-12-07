@@ -10,6 +10,7 @@ import { ensureHljsTheme } from "../../lib/hljs.js";
 import { editorDraftMethods } from "../editor/editorDraft.js";
 import { editorSubmissionMethods } from "../editor/editorSubmission.js";
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import LinkPicker from "./LinkPicker.js";
 import MarkdownTableDialog from "./MarkdownTableDialog.js";
 import ConfluenceMacroDialog from "./ConfluenceMacroDialog.js";
@@ -45,7 +46,7 @@ const URL_RE = /^https?:\/\/\S+$/i;
 
 export default {
   name: "CommentEditor",
-  components: { LinkPicker, MarkdownTableDialog, AgentSettingsDialog, ConfluenceMacroDialog },
+  components: { RequestNotice, LinkPicker, MarkdownTableDialog, AgentSettingsDialog, ConfluenceMacroDialog },
   props: {
     ticketKey: { type: String, required: true },
     initial: { type: String, default: "" },            // 수정 시 기존 HTML
@@ -818,9 +819,7 @@ export default {
           // attachment ids and the old mutation id, producing a broken image on the next submit.
           if (this.draftKey()) await this.flushDraft();
         }
-        this.err = (e && e.uncertain ? "반영 여부 확인 필요: "
-          : (e && e.needLogin ? "로그인 후 다시 제출하세요: " : "저장 실패: "))
-          + ((e && e.message) || e);
+        this.err = e;
       } finally {
         if (this._ed && !this._dead) this._ed.setEditable(true);
         this.busy = false;

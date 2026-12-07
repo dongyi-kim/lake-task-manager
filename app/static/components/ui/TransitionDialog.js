@@ -15,6 +15,7 @@
 //     (버튼이 둘이면 안 된다) 에디터의 submit() 을 ref 로 부른다 — 이미지 업로드·초안 정리가
 //     그 안에 들어 있어, 밖에서 다시 짜면 반드시 어긋난다.
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import Avatar from "./Avatar.js";
 import CommentEditor from "./CommentEditor.js";
 import { fromBackdrop } from "../../lib/backdrop.js";
@@ -26,7 +27,7 @@ export default {
   name: "TransitionDialog",
   mixins: [formDraft(function () { return this.pendingScope(); },
     ["days", "hours", "minutes", "resolution", "user", "transitionMutationId", "pendingTransitionPayload"], "ed")],
-  components: { Avatar, CommentEditor },
+  components: { RequestNotice, Avatar, CommentEditor },
   props: { ticket: { type: String, required: true }, transition: { type: Object, required: true } },
   emits: ["close", "done"],
   data() {
@@ -224,9 +225,7 @@ export default {
           this.pendingTransitionPayload = null;
         }
         // Jira 가 거절한 이유를 그대로 보인다 — 삼키면 무엇을 고쳐야 할지 알 수 없다.
-        this.err = (e && e.uncertain ? "반영 여부 확인 필요: "
-          : (e && e.needLogin ? "로그인 후 같은 내용으로 다시 시도하세요: " : ""))
-          + ((e && e.message) || "전이에 실패했습니다.");
+        this.err = e;
         await this.flushFormDraft();
         throw e;
       }
@@ -315,7 +314,7 @@ export default {
 
       <div class="trx-f2">
         <span v-if="formDraftError" class="trx-err" role="alert">{{ formDraftError }}</span>
-        <span v-if="err" class="trx-err">{{ err }}</span>
+        <RequestNotice v-if="err" :error="err" operation="write" context="상태 변경" :busy="busy" />
         <span v-else-if="problems.length" class="trx-need">입력 필요: {{ problems.join(' · ') }}</span>
         <button class="trx-cancel" :disabled="busy || !!transitionMutationId" @click="discardFormDraft">초안 삭제</button>
         <button class="trx-cancel" @click="closeGuarded">취소</button>
