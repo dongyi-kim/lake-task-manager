@@ -505,17 +505,21 @@ class Cache:
     def patch_values(self, keys, transform, *, before, fence):
         """Patch confirmed fields in older active rows; retain age and invalidation evidence."""
         with self._lock:
-            if self._write_fence != fence:
+            if self._write_fence != fence or self._conn.in_transaction:
                 return
             try:
+                self._conn.execute('BEGIN IMMEDIATE')
                 for key in dict.fromkeys(keys):
-                    row = self._conn.execute("SELECT payload,fetched_at FROM cache WHERE key=?", (key,)).fetchone()
+                    row = self._conn.execute("SELECT c.payload,c.fetched_at,EXISTS(SELECT 1 FROM cache_invalidated i WHERE i.key=c.key) "
+                                             "FROM cache c WHERE c.key=?", (key,)).fetchone()
                     if row is None or row[1] > before:
                         continue
                     value = transform(json.loads(row[0]))
                     if value is not None:
                         self._conn.execute("UPDATE cache SET payload=? WHERE key=?",
                             (json.dumps(value, ensure_ascii=False), key))
+                        if row[2]: # UPDATE's freshness trigger must not authorize unrelated old fields.
+                            self._conn.execute('INSERT OR IGNORE INTO cache_invalidated VALUES (?)', (key,))
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()

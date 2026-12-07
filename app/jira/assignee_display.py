@@ -2,7 +2,7 @@
 from app.domain.names import real_name
 
 
-def patch_assignee(client, key, user_id, started, parent, epic):
+def patch_assignee(client, key, user_id, started, parent, epic, *, fence):
     display = client.display_name_cached(user_id) or user_id if user_id else None
     user = {'name': user_id, 'displayName': display} if user_id else None
     def patch(value):
@@ -18,4 +18,4 @@ def patch_assignee(client, key, user_id, started, parent, epic):
     for owner, kind in ((parent, 'sub'), (epic, 'epic')):
         if owner:
             keys.extend((f'children:{client.env}:{owner}', f'siblings:{client.env}:{kind}:{owner}'))
-    client.cache.patch_values(keys, patch, before=started, fence=client.cache.fence())
+    client.cache.patch_values(keys, patch, before=started, fence=fence)

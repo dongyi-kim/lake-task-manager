@@ -48,6 +48,7 @@ from app.jira.mutation_recovery import (MutationReceiptStore,
                                         reconcile_created_issue,
                                         reconcile_transition)
 from app.jira.workload_service import JiraWorkloadMixin, workload_category
+from app.jira.mutation_order import ordered_ticket_mutation
 from app.jira.jql_budget import claim_physical_query
 from app.jira.jql_scheduling import BoundedQueryScheduler
 from app.jira.jql_strategy import execution_plan, hydrate_pending
@@ -3500,6 +3501,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
         except Exception:
             return False
 
+    @ordered_ticket_mutation
     def update_fields(self, key, fields):
         """필드 수정(PUT /issue). fields 는 Jira 형식 그대로 — 변환은 라우트가 한다."""
         fields = fields or {}
@@ -4519,6 +4521,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
                 for choice in choices):
             raise ValueError("선택한 처리 방법이 현재 전환에서 허용되지 않습니다.")
 
+    @ordered_ticket_mutation
     def do_transition(self, key, transition_id, *, time_spent=None, assignee=None,
                       resolution=None, comment=None, target_status_id=None,
                       target_status_name=None, target_status_category=None,
@@ -5174,19 +5177,21 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
         }
 
     # ── 담당자 ────────────────────────────────────────────────────────
+    @ordered_ticket_mutation
     def set_assignee(self, key, user_id):
         """담당자 지정/해제. user_id 가 비면 해제(Jira 는 name=null 로 받는다)."""
-        started = time.time()
         parent, epic = self._lineage_of(key)
+        started = time.time()
         self.provider.put_json(f"/rest/api/2/issue/{key}/assignee",
                                {"name": user_id or None})
         self._invalidate_ticket(key)
         self._invalidate_people_views()   # 담당 변경 → 전/후 담당자의 워크로드/활동 집계가 낡는다
         self._record_mutation(MutationEvent(
             "assignee", key, changed_fields=("assignee",)))
+        fence = self.cache.fence()
         try:
             from app.jira.assignee_display import patch_assignee
-            patch_assignee(self, key, user_id, started, parent, epic)
+            patch_assignee(self, key, user_id, started, parent, epic, fence=fence)
         except Exception:
             self._log_once('assignee-display', '[cache] 담당자 변경은 완료했지만 표시 캐시를 갱신하지 못했습니다.')
         return {"ok": True}
