@@ -57,7 +57,7 @@ export default {
       finally { this.working = false; this.actionKind = ''; }
     },
     requestLogin() {
-      if (this.disabled || !this.failure?.needsLogin) return;
+      if (!this.failure?.needsLogin) return;
       // The application shell owns authentication. Only this explicit click asks it to act.
       window.dispatchEvent(new CustomEvent('request-service-login', { detail: { service: this.failure.service } }));
     },
@@ -80,7 +80,7 @@ export default {
       <div v-if="showRetry || showCheck || failure.needsLogin" class="request-notice-actions">
         <button v-if="showRetry" type="button" :disabled="disabled" @click="runAction(retry)">{{ retryLabel || '다시 불러오기' }}</button>
         <button v-if="showCheck" type="button" :disabled="disabled" @click="runAction(check, 'check')">처리 결과 확인</button>
-        <button v-if="failure.needsLogin" type="button" :disabled="disabled" @click="requestLogin">{{ serviceLabel }} 로그인</button>
+        <button v-if="failure.needsLogin" type="button" @click="requestLogin">{{ serviceLabel }} 로그인</button>
       </div>
       <details v-if="failure.technical" class="request-notice-details">
         <summary>상세 정보</summary>
