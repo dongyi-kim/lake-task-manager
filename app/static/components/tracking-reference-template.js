@@ -22,8 +22,10 @@ export default `
   </form>
   <div v-if="picker" class="rf-picker-backdrop" @click="picker = ''"></div>
   <p v-if="validation" class="rf-alert" role="alert">{{ validation }}</p>
-  <p v-if="optionsError" class="rf-alert" role="alert">{{ optionsError }} <button @click="initialize">다시 연결</button></p>
-  <p v-if="error" class="rf-alert" role="alert">{{ error }} <button @click="initialize">최근 실행 확인</button></p>
+  <RequestNotice :error="optionsError" service="jira" context="조회 대상" :retry="initialize" :busy="pending" :cached="optionsLoaded" />
+  <RequestNotice :error="error" service="jira" context="기간 활동 조회" :operation="errorOperation"
+                 :retry="errorOperation === 'read' ? errorRetry : undefined" :check="errorOperation === 'write' ? initialize : undefined"
+                 :busy="pending || resultPending" :cached="!!run" />
   <section v-if="collectionRun" class="rf-collection" aria-label="수집 진행 상태" :class="{'is-paused':canResume,'is-active':progressView.active}">
     <div class="rf-collection-line">
       <span class="rf-collection-stage" role="status"><strong>{{ progressView.label }}</strong><span v-if="progressView.count">{{ progressView.count }}</span></span>
@@ -39,7 +41,8 @@ export default `
     <p v-if="progressView.message" class="rf-collection-note">{{ progressView.message }}</p>
     <p v-if="collectionError" class="rf-collection-note">{{ collectionError }}</p>
   </section>
-  <div v-if="pollError" class="rf-alert" role="alert">{{ pollError }} 상태 연결을 자동으로 다시 확인합니다. 서버 수집 요청은 유지됩니다. <button @click="refreshCollection" :disabled="pending">지금 확인</button></div>
+  <div v-if="pollError"><RequestNotice :error="pollError" service="jira" context="수집 상태" :retry="refreshCollection" retry-label="지금 확인" :busy="pending" :cached="!!collectionRun" />
+    <p class="rf-collection-note">상태 연결을 자동으로 다시 확인합니다. 서버 수집 요청은 유지됩니다.</p></div>
   <template v-if="run">
     <div class="rf-run-status" :class="{'is-partial':provisional}"><span class="rf-status-dot"></span><strong>{{ previousResult ? '화면: 이전 조회 결과' : '화면: 저장 결과' }}</strong><span>{{ dateLabel(run.request?.startDate) }} — {{ dateLabel(run.request?.endDate) }}</span><span>{{ observationLabel }}</span>
       <span v-if="provisional">확인된 활동만 표시 · 잠정 집계</span><span v-if="changedRequest" class="rf-draft">조건 변경됨 · 조회 시 적용</span>
@@ -60,7 +63,7 @@ export default `
     <div class="rf-dialog-body">
       <div v-if="overlay === 'history'" class="rf-history"><p class="rf-muted">저장된 결과를 엽니다. 다시 수집하지 않습니다.</p><button v-for="item in recent" :key="item.id" @click="openPrevious(item.id)" :disabled="pending"><span><strong>{{ dateLabel(item.request?.startDate) }} — {{ dateLabel(item.request?.endDate) }}</strong><small>{{ item.request?.modules?.length || '전체' }} 모듈 · {{ item.request?.people?.length || '전체' }} 사람</small></span><span>{{ statusLabel(item.status) }}</span></button></div>
       <div v-if="overlay === 'copy'"><p class="rf-muted">{{ reportEvidenceOpen && summaryDisabled ? "현재 티켓의 조회 기간 내 활동입니다." : "현재 보고 범위와 필터가 반영된 내용입니다." }}</p><textarea ref="reportText" class="rf-copy-text" v-model="reportCopyText" aria-label="보고서 내용"></textarea><div class="rf-dialog-actions"><span role="status">{{ copyState }}</span><button class="rf-primary" @click="copyReport">클립보드에 복사</button></div></div>
-      <div v-if="overlay === 'ai'" class="rf-ai"><p class="rf-muted">{{ dateLabel(run?.request?.startDate) }} — {{ dateLabel(run?.request?.endDate) }} · 선택 계층과 관계없이 전체 조회 결과를 요약합니다.</p><p v-if="provisional" class="rf-warning">일부 수집 근거에 따른 잠정 요약</p><p v-if="!options.aiEnabled">{{ options.aiReason || 'AI 연결 설정이 필요합니다.' }}</p><button class="rf-primary" @click="summarize" :disabled="!options.aiEnabled || aiPending || busy">{{ aiPending ? '근거를 읽는 중…' : ai ? 'AI 요약 다시 생성' : 'AI 요약 생성' }}</button><p v-if="aiError" class="rf-alert" role="alert">{{ aiError }}</p><ul v-if="ai"><li v-for="(item,i) in ai.items || []" :key="i">{{ item.text }}<div><button v-for="id in item.evidenceIds || []" :key="id" class="rf-text-button" @click="openAiEvidence(id)">{{ evidenceLabel(id) }} · 근거</button></div></li></ul><p v-if="ai" class="rf-muted">추가 Jira 조회 없음 · 사용 토큰 {{ ai.usage?.totalTokens ?? '미확인' }}</p></div>
+      <div v-if="overlay === 'ai'" class="rf-ai"><p class="rf-muted">{{ dateLabel(run?.request?.startDate) }} — {{ dateLabel(run?.request?.endDate) }} · 선택 계층과 관계없이 전체 조회 결과를 요약합니다.</p><p v-if="provisional" class="rf-warning">일부 수집 근거에 따른 잠정 요약</p><p v-if="!options.aiEnabled">{{ options.aiReason || 'AI 연결 설정이 필요합니다.' }}</p><button class="rf-primary" @click="summarize" :disabled="!options.aiEnabled || aiPending || busy">{{ aiPending ? '근거를 읽는 중…' : ai ? 'AI 요약 다시 생성' : 'AI 요약 생성' }}</button><RequestNotice :error="aiError" service="app" context="AI 요약" operation="write" :busy="aiPending" /><ul v-if="ai"><li v-for="(item,i) in ai.items || []" :key="i">{{ item.text }}<div><button v-for="id in item.evidenceIds || []" :key="id" class="rf-text-button" @click="openAiEvidence(id)">{{ evidenceLabel(id) }} · 근거</button></div></li></ul><p v-if="ai" class="rf-muted">추가 Jira 조회 없음 · 사용 토큰 {{ ai.usage?.totalTokens ?? '미확인' }}</p></div>
       <div v-if="overlay === 'audit'" class="rf-audit"><p>시작일·종료일 포함 · 한국 시간 · 기간 중 담당 업무와 본인 활동 · 조직과 WBS는 현재 설정 기준</p><p>생성·완료는 고유 티켓 수. 재오픈·재완료 사건은 상세 근거에 표시. 삭제된 댓글과 과거 편집본은 복원하지 않습니다.</p><p class="rf-muted">수집 단계는 조회 당시 기록입니다. 처리 완료여도 댓글·변경 이력이 일부 미확인일 수 있습니다. 화면 분류는 현재 VOC 설정, 탐색은 검색·강조 조건, 기간 활동은 선택한 보고 범위 기준입니다. 업무 요약의 활동 분류·현재 상태 필터 적용 전 수치입니다.</p>
         <dl aria-label="수집 단계별 티켓 수"><template v-for="stage in collectionAudit.stages" :key="stage.id"><dt>{{ stage.label }}</dt><dd :data-collection-stage="stage.id"><template v-if="collectionAudit.recorded">전체 {{ stage.total ?? '미확인' }} · VOC {{ stage.voc ?? '미확인' }} · {{ stage.state }}</template><template v-else>미기록</template></dd></template></dl>
         <p class="rf-muted">수집 당시 VOC: {{ collectionAudit.frozenVocComponent || '미기록' }}<template v-if="collectionAudit.vocComponentChanged"> · 현재 분류 설정: {{ collectionAudit.currentVocComponent }}</template></p>

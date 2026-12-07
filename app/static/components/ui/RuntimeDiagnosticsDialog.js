@@ -1,5 +1,6 @@
 import { api } from "../../lib/api.js";
 import { copyText } from "../../lib/ticketlink.js";
+import RequestNotice from "./RequestNotice.js";
 
 const EVENTS = {
   component_failed: "오류 감지", runtime_stalled: "응답 지연", runtime_responsive: "응답 회복",
@@ -15,9 +16,10 @@ const KINDS = { abnormal_exit: "비정상 종료", native_crash: "네이티브 �
 
 export default {
   name: "RuntimeDiagnosticsDialog",
+  components: { RequestNotice },
   emits: ["close"],
   data: () => ({ files: [], incidents: [], records: [], windowInfo: null, selectedAt: "", localTime: "",
-    truncated: false, loading: false, error: "", copyNotice: "", expanded: {} }),
+    truncated: false, loading: false, error: "", requestError: null, requestedAt: null, copyNotice: "", expanded: {} }),
   computed: {
     currentIncident() {
       return this.incidents.find(row => new Date(row.at).getTime() === new Date(this.windowInfo?.at).getTime());
@@ -51,7 +53,7 @@ export default {
     async load(at = this.windowInfo?.at) {
       this._controller?.abort();
       const controller = this._controller = new AbortController(), requestId = ++this._requestId;
-      this.loading = true; this.error = "";
+      this.loading = true; this.error = ""; this.requestError = null; this.requestedAt = at;
       try {
         const state = await api.raw(this.incidentUrl(at), { signal: controller.signal });
         if (!this._alive || requestId !== this._requestId) return;
@@ -66,7 +68,7 @@ export default {
         this.truncated = !!state.truncated;
       } catch (error) {
         if (this._alive && requestId === this._requestId) {
-          this.error = "오류 기록을 불러오지 못했습니다. 새로고침해 주세요.";
+          this.requestError = error;
           this.selectedAt = this.currentIncident?.at || "";
         }
       } finally { if (this._alive && requestId === this._requestId) this.loading = false; }
@@ -145,7 +147,8 @@ export default {
       <p v-if="copyNotice" role="status" style="margin:0">{{ copyNotice }}</p>
       <p v-if="truncated" style="margin:0;color:var(--muted)">표시량을 제한했습니다. 선택 시각에 가까운 기록부터 포함하며, 다운로드에도 같은 제한을 적용합니다.</p>
       <p v-if="error" role="alert" style="margin:0;color:var(--red,#c0392b)">{{ error }}</p>
-      <p v-if="!loading && !error && !records.length" role="status">저장된 오류·복구 기록이 없습니다.</p>
+      <RequestNotice :error="requestError" service="app" context="오류 기록" :retry="() => load(requestedAt)" :busy="loading" :cached="!!windowInfo" />
+      <p v-if="!loading && !error && !requestError && !records.length" role="status">저장된 오류·복구 기록이 없습니다.</p>
       <details v-if="files.length"><summary style="cursor:pointer">파일별 다운로드</summary>
         <div aria-label="오류 기록 다운로드" style="display:flex;flex-wrap:wrap;gap:8px 16px;padding-top:8px">
           <a v-for="file in files" :key="file.name" :href="downloadUrl(file.name)" download

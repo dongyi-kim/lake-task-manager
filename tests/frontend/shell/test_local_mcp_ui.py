@@ -5,6 +5,7 @@ workflow. No Jira, real token, credentials file, injected latency, or external A
 """
 import json
 import os
+import secrets
 import socket
 import threading
 import time
@@ -30,13 +31,23 @@ def static_server():
         def log_message(self, *_args):
             pass
 
-    server = StaticServer(("127.0.0.1", 0), partial(Handler, directory=str(STATIC_ROOT)))
+    # Avoid browser-blocked low ephemeral ports (for example 2049 on Windows).
+    for attempt in range(20):
+        try:
+            server = StaticServer(("127.0.0.1", 49152 + secrets.randbelow(16384)),
+                                  partial(Handler, directory=str(STATIC_ROOT)))
+            break
+        except OSError:
+            if attempt == 19:
+                raise
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
-    server.server_close()
-    worker.join(timeout=2)
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
 
 
 @pytest.fixture

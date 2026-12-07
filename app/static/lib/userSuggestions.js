@@ -85,12 +85,20 @@ function finalUsers(query, serverItems, localItems) {
 }
 
 /** FieldEdit용. 서버 캐시는 재사용하되 최근값 병합은 매번 다시 해 방금 고른 사람도 즉시 반영한다. */
-export function createUserTypeahead(ticketKey, localItems) {
-  const runner = createTypeahead((q) => api.mentionUsers(q, ticketKey),
+export function createUserTypeahead(ticketKey, localItems, { onError } = {}) {
+  let generation = 0;
+  const runner = createTypeahead((q) => {
+    const current = generation;
+    return api.mentionUsers(q, ticketKey).catch(error => {
+      if (current === generation && onError) onError(error, q);
+      throw error;
+    });
+  },
                                  { minLen: 1, allowEmpty: true });
   return {
-    cancel: runner.cancel,
+    cancel() { generation++; runner.cancel(); },
     run(query) {
+      generation++;
       const q = String(query || "").trim();
       return runner.run(q).then((items) => items == null ? null : finalUsers(q, items, localItems));
     },

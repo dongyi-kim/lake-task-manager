@@ -21,7 +21,7 @@ def test_document_retry_is_bounded_preserves_body_and_recovers(editor_browser):
     page.get_by_role('button', name='최신 여부 확인', exact=True).click()
     page.get_by_role('button', name='새 버전 보기', exact=True).click()
     expect(page.locator('.conf-read-notice')).to_contain_text('문서를 다시 불러오는 중')
-    expect(page.locator('.conf-read-notice')).to_have_attribute('role','alert')
+    expect(page.locator('.conf-read-notice .request-notice')).to_have_attribute('role','alert')
     assert len(attempts) == 2
     expect(page.locator('.conf-document-body h2').first).to_have_text('버전 2 본문')
     expect(page.locator('.conf-read-notice')).to_contain_text('이전에 불러온 내용')
@@ -42,16 +42,17 @@ def test_document_browser_timeout_has_read_specific_error_and_one_retry(editor_b
     page.clock.install()
     held = []
     page.route('**/api/confluence/pages/12', lambda route: held.append(route))
-    page.goto(base + '/#/confluence/12')
+    with page.expect_request('**/api/confluence/pages/12'):
+        page.goto(base + '/#/confluence/12')
     expect(page.locator('.conf-reader')).to_have_attribute('aria-busy','true')
-    page.clock.fast_forward(36000)
+    page.clock.fast_forward(241000)  # The shared read deadline is four minutes.
     expect(page.locator('.conf-read-notice')).to_contain_text('문서를 다시 불러오는 중')
     page.clock.fast_forward(1500)
     page.wait_for_function('document.querySelector(".conf-read-notice").textContent.includes("다시 불러오는 중")')
     assert len(held) == 2
-    page.clock.fast_forward(36000)
-    expect(page.locator('.conf-read-notice')).to_have_attribute('role','alert')
-    expect(page.locator('.conf-read-notice')).to_contain_text('문서 응답 대기 시간이 초과')
+    page.clock.fast_forward(241000)
+    expect(page.locator('.conf-read-notice .request-notice')).to_have_attribute('role','alert')
+    expect(page.locator('.conf-read-notice .request-notice[data-kind="timeout"]')).to_be_visible()
     expect(page.locator('.conf-read-notice')).not_to_contain_text('입력은 보존')
     expect(page.locator('.conf-reader')).to_have_attribute('aria-busy','false')
     assert len(held) == 2 and not errors
@@ -67,7 +68,7 @@ def test_authentication_failure_does_not_repeat_or_open_jira_login(editor_browse
         route.fulfill(status=401,json={'service':'confluence','needLogin':True,'reason':'authentication','error':'expired'})
     page.route('**/api/confluence/pages/12',expired)
     page.goto(base + '/#/confluence/12')
-    expect(page.locator('.conf-read-notice')).to_contain_text('Confluence 인증 연결')
+    expect(page.locator('.conf-read-notice .request-notice[data-kind="auth"]')).to_be_visible()
     expect(page.locator('.conf-read-notice')).not_to_contain_text('시간이 초과')
     assert len(calls) == 1
     assert not page.locator('.login-overlay').count()

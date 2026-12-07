@@ -6,13 +6,15 @@ import { retainedViewRefresh } from "../../lib/viewRefresh.js";
 import { moduleColor, categoryColor, wbsColor, statusLabel } from "../../lib/colors.js";
 import { isTicketUnread, observeTicketUpdates } from "../../lib/ticketUpdates.js";
 import TicketUpdateMark from "../ui/TicketUpdateMark.js";
+import RequestNotice from "../ui/RequestNotice.js";
 
 export default {
   name: "WbsView",
+  components: { RequestNotice },
   mixins: [retainedViewRefresh(function () { return this.refresh(); })],
   data() { return { D: null, err: "", unit: "month", expanded: {}, epicTree: {}, treeRetrying: {},
                     // Epic 별로 '못 가져온 하위 수'(-1 = 통째로 실패). 없는 것과 못 받은 것은 다르다.
-                    partial: {}, hideBugVoc: true, _rt: null, _onResize: null }; },
+                    partial: {}, treeErrors: {}, hideBugVoc: true, _rt: null, _onResize: null }; },
   created() {
     window.addEventListener("ticket-updates-changed", this._ticketUpdate = e => this.updateReadRows(e.detail?.keys));
     window.addEventListener('api-cache-updated', this._cacheUpdate = e => this.applyCacheUpdate(e.detail));
@@ -37,12 +39,12 @@ export default {
     window.addEventListener('workspace-config-updated', this._workspaceUpdate = () => {
       if (this._refreshActive === false) { this._refreshDirty = true; return; }
       api.wbs().then(d => { this.D = d; this.err = ''; this.scheduleRender(); })
-        .catch(e => { this.err = e.message; });
+        .catch(e => { this.err = e; });
     });
   },
   async mounted() {
     try { this.D = await api.wbs(); this.$nextTick(() => this.renderGantt()); }
-    catch (e) { this.err = e.message; }
+    catch (e) { this.err = e; }
     this._onResize = () => { clearTimeout(this._rt); this._rt = setTimeout(() => this.renderGantt(), 150); };
     window.addEventListener("resize", this._onResize);
   },
@@ -89,7 +91,10 @@ export default {
       if (removed) {
         if (path === '/api/wbs') this.D = null;
         const match = path.match(/^\/api\/epic\/([^/]+)\/tree$/);
-        if (match) delete this.epicTree[decodeURIComponent(match[1])];
+        if (match) {
+          const key = decodeURIComponent(match[1]);
+          delete this.epicTree[key]; delete this.treeErrors[key];
+        }
         this.scheduleRender();
         return;
       }
@@ -101,6 +106,7 @@ export default {
         if (!key || !Array.isArray(this.epicTree[key])) return;
         this.epicTree[key] = Array.isArray(value) ? value : (value.tree || []);
         delete this.partial[key];
+        delete this.treeErrors[key];
       }
       this.scheduleRender();
     },
@@ -117,7 +123,7 @@ export default {
         this.D = await api.wbs(); this.err = ""; this.$nextTick(() => this.renderGantt());
         await Promise.all(Object.keys(this.epicTree).map(key => this.loadEpicTree(key, true)));
       }
-      catch (e) { this.err = e.message; }
+      catch (e) { this.err = e; }
     },
     loadEpicTree(key, force = false) {
       if (!force && this.epicTree[key] !== undefined) return Promise.resolve(this.epicTree[key]);
@@ -136,14 +142,17 @@ export default {
           const arr = Array.isArray(t) ? t : ((t && t.tree) || []);
           if (t && !Array.isArray(t) && t.partial) this.partial[key] = t.missing || 1;
           else delete this.partial[key];
+          if (t?.partial) this.treeErrors[key] = t;
+          else delete this.treeErrors[key];
           this.epicTree[key] = arr;
           delete this.treeRetrying[key];
           this.scheduleRender();
         })
         // 실패 시 이미 보던 행은 보존한다. 첫 조회 실패도 **없음**이 아니라 실패 상태로 남긴다.
-        .catch(() => {
+        .catch((error) => {
           if (!fresh()) return;
           this.epicTree[key] = previous || []; this.partial[key] = -1;
+          this.treeErrors[key] = error;
           delete this.treeRetrying[key]; this.scheduleRender();
         });
     },
@@ -451,8 +460,10 @@ export default {
   },
   template: `
   <div class="wbs-view">
-    <div v-if="err" class="err">데이터를 불러오지 못했습니다: {{ err }}</div>
-    <div v-else-if="D && !D.wbs.length" class="note wbs-empty" role="status">
+    <RequestNotice :error="err" service="jira" context="WBS" :retry="refresh" :cached="!!D" />
+    <RequestNotice v-for="(error, key) in treeErrors" :key="key" :error="error" service="jira" :context="key + ' 하위 티켓'"
+                   :retry="() => retryEpicTree(key)" :busy="!!treeRetrying[key]" :cached="!!epicTree[key]?.length" />
+    <div v-if="D && !D.wbs.length" class="note wbs-empty" role="status">
       등록된 WBS Task가 없습니다. 설정 → 인력 · WBS 관리에서 첫 Task를 추가하세요.
     </div>
     <template v-else-if="D">
@@ -500,6 +511,6 @@ export default {
         <button class="fab-btn" :class="{ on: hideBugVoc }" @click="toggleBugVoc" title="Bug·VoC 티켓을 트리에서 숨김 (진척률 계산은 원래 제외)">{{ hideBugVoc ? '☑' : '☐' }} Bug/VoC 숨김</button>
       </div>
     </template>
-    <div v-else class="loading page">불러오는 중…</div>
+    <div v-else-if="!err" class="loading page">불러오는 중…</div>
   </div>`,
 };

@@ -13,6 +13,7 @@ import confluenceRecents from '../../lib/confluenceRecents.js';
 import ConfluenceTreeRow from '../ui/ConfluenceTreeRow.js';
 import { readConfluence } from '../../lib/confluenceRead.js';
 import ConfluenceReadNotice from '../ui/ConfluenceReadNotice.js';
+import RequestNotice from '../ui/RequestNotice.js';
 
 const pageId = () => location.hash.match(/^#\/confluence\/(\d+)/)?.[1] || "";
 const nextStart = data => data?._links?.next ? Number(data.start || 0) + Number(data.size ?? data.results?.length ?? 0) : null;
@@ -20,10 +21,10 @@ const merge = (old, rows) => [...new Map([...old, ...rows].map(row => [String(ro
 
 export default {
   name: "ConfluenceView",
-  components: { ConfluencePanel, ConfluenceDocumentList, ConfluenceComposer, ConfluencePageMenu, ConfluenceTreeRow, ConfluenceReadNotice },
+  components: { ConfluencePanel, ConfluenceDocumentList, ConfluenceComposer, ConfluencePageMenu, ConfluenceTreeRow, ConfluenceReadNotice, RequestNotice },
   mixins: [confluenceLayout, confluenceTree, confluenceSavedTree, confluenceRecents],
   data() { return { base: "", favorites: [], recentDocuments: [], navigationFolds: readNavigationFolds(), spaces: [], space: "", spacesNext: null,
-    loading: false, error: "", doc: null, selectedId: "", reading: false, readError: "", readFailure: null, readSlow: false, readRetrying: false, requestedVersion: null,
+    loading: false, error: "", localError: "", doc: null, selectedId: "", reading: false, readError: "", readFailure: null, readContext: "document", readSlow: false, readRetrying: false, requestedVersion: null,
     checking: false, revision: null, revisionError: "",
     headings: [], activeHeading: "", composing: false, editingPage: null, openingEditor: false, composeParent: null, contextPage: null }; },
   computed: {
@@ -55,12 +56,12 @@ export default {
     async editDocument() {
       if (this.openingEditor || !this.doc) return;
       const id = this.doc.id, generation = this._readGeneration;
-      this.openingEditor = true; this.readError = "";
+      this.openingEditor = true; this.readError = ""; this.readFailure = null; this.readContext = "source";
       try {
         const source = await api.confluenceSource(id);
         if (generation !== this._readGeneration) return;
         this.editingPage = source; this.composeParent = null; this.closeDrawer(); this.stopToc(); this.headings = []; this.composing = true;
-      } catch (error) { if (generation === this._readGeneration) this.readError = error.message; }
+      } catch (error) { if (generation === this._readGeneration) { this.readError = error; this.readFailure = error; } }
       finally { this.openingEditor = false; }
     },
     closeCompose() { this.composing = false; this.$nextTick(() => this.buildToc()); },
@@ -74,7 +75,7 @@ export default {
         this.favorites = readFavorites(this.base).filter(row => spaces.has(String(row.space || "").toLowerCase()));
         this.loadRecentDocuments();
         this.loadSavedTrees(); }
-      catch (error) { this.error = error.message; }
+      catch (error) { this.error = error; }
       this._navigationReady = true;
       this.loadSpaces(); this._hash();
     },
@@ -85,7 +86,7 @@ export default {
         this.spaces = merge(more ? this.spaces : [], data.results || []);
         this.spacesNext = nextStart(data);
         if (!this.space && this.spaces.length) { this.space = this.spaces[0].key; await this.changeSpace(); }
-      } catch (error) { this.error = error.message; }
+      } catch (error) { this.error = error; }
       finally { this.loading = false; }
     },
     async changeSpace() {
@@ -105,7 +106,7 @@ export default {
       this.requestedVersion = version;
       this._readAbort?.abort();
       const controller = this._readAbort = new AbortController();
-      this.readSlow = false; this.readRetrying = false; this.readFailure = null;
+      this.readSlow = false; this.readRetrying = false; this.readFailure = null; this.readContext = "document";
       const slowTimer = setTimeout(() => { if (gen === this._readGeneration) this.readSlow = true; }, 8000);
       const replacing = String(this.doc?.id) === String(id);
       const scrollTop = replacing ? this.$refs.reader?.scrollTop || 0 : 0;
@@ -134,7 +135,7 @@ export default {
         if (result.isLatest) await this.read(id, null, true);
         if (String(this.selectedId) === String(id)) this.revision = result;
       } }
-      catch (error) { if (gen === this._readGeneration) { this.revision = null; this.revisionError = error.message;
+      catch (error) { if (gen === this._readGeneration) { this.revision = null; this.revisionError = error;
         if ([403, 404].includes(error.status)) { this.doc = null; this.headings = []; this.stopToc(); } } }
       finally { if (gen === this._readGeneration) this.checking = false; }
     },
@@ -144,7 +145,7 @@ export default {
         : [...this.favorites, { id: String(this.doc.id), title: this.doc.title, space: this.doc.space?.key || "" }];
       this.saveFavorites();
     },
-    saveFavorites() { try { writeFavorites(this.base, this.favorites); } catch (_) { this.readError = "즐겨찾기를 저장하지 못했습니다. 브라우저 저장 공간을 확인해 주세요."; } },
+    saveFavorites() { this.localError = ""; try { writeFavorites(this.base, this.favorites); } catch (_) { this.localError = "즐겨찾기를 저장하지 못했습니다. 브라우저 저장 공간을 확인해 주세요."; } },
     toggleNavigationList(name) {
       this.navigationFolds[name] = !this.navigationFolds[name];
       try { localStorage.setItem("ltm.confluence.navigation-folds", JSON.stringify(this.navigationFolds)); } catch (_) { /* session state remains */ }
@@ -229,13 +230,13 @@ export default {
             :nodes="savedTreeNodes" :favorites="favoriteIds" :recents="recentDocumentIds" :pending="savedTreePending" :errors="savedTreeErrors" @expand="expandSavedTree" @menu="showPageMenu" />
           <ConfluenceDocumentList title="최근 열어본 문서" :rows="recentMenu" :selected-id="selectedId" :expanded="!navigationFolds.recent" @toggle="toggleNavigationList('recent')" @open="open" empty-text="열어본 문서가 여기에 표시됩니다."
             :nodes="savedTreeNodes" :favorites="favoriteIds" :recents="recentDocumentIds" :pending="savedTreePending" :errors="savedTreeErrors" @expand="expandSavedTree" @menu="showPageMenu" />
-          <p v-if="error" class="conf-error" role="alert">{{ error }} <button class="conf-more" @click="loadSpaces()">다시 시도</button></p>
+          <RequestNotice :error="error" service="confluence" context="Space 목록" :retry="loadSpaces" retry-label="다시 시도" :busy="loading" :cached="!!spaces.length" />
           <div class="conf-tree-caption"><span>페이지 트리</span><span>{{ tree.count }}</span></div>
           <div class="conf-tree" :class="{'is-finding': tree.searching}" role="navigation" aria-label="문서 트리" :aria-busy="treeLoading">
             <ConfluenceTreeRow v-for="row in tree.rows" :key="row.id" :row="row" :selected-id="selectedId" :favorite="favoriteIds.has(row.id)" :recent="recentDocumentIds.has(row.id)"
               :current-match="activeMatch === row.id" :pending="treeLoading && treePending === row.id" @toggle="toggle" @open="open" @menu="showPageMenu" />
             <p v-if="treeLoading" class="conf-muted" role="status">문서 목록을 불러오는 중…</p>
-            <p v-if="treeError" class="conf-error" role="alert">{{ treeError }} <button class="conf-more" @click="loadTree()">문서 목록 다시 시도</button></p>
+            <RequestNotice :error="treeError" service="confluence" context="문서 목록" :retry="loadTree" retry-label="문서 목록 다시 시도" :busy="treeLoading" :cached="!!tree.count" />
             <p v-if="!treeLoading && !tree.count && !treeError" class="conf-muted">이 Space에서 볼 수 있는 문서가 없습니다.</p>
           </div>
         </div>
@@ -251,8 +252,9 @@ export default {
           <div v-if="doc" class="conf-actions"><button class="btn conf-favorite-toggle" @click="toggleFavorite" :aria-pressed="isFavorite" :aria-label="isFavorite ? '즐겨찾기 해제' : '즐겨찾기 추가'">{{ isFavorite ? '★' : '☆' }}</button><button class="btn conf-check" @click="checkLatest" :disabled="checking || reading" aria-label="최신 여부 확인"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 8a6 6 0 10-1 6M16 3v5h-5"/></svg><span>{{ checking ? '확인 중…' : '최신 여부 확인' }}</span></button><a :href="doc.url" target="_blank" rel="noopener noreferrer" class="btn conf-external" aria-label="Confluence에서 열기" title="Confluence에서 열기"><span>원문</span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M11 3h6v6M17 3l-8 8M8 4H4v12h12v-4"/></svg></a><button v-if="headings.length" class="btn conf-toc-toggle" @click="toggleToc" :aria-expanded="showToc" aria-controls="conf-document-toc"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M4 10h12M4 15h8"/></svg>목차</button></div>
         </header>
         <ConfluenceReadNotice :error="readError ? (readFailure || readError) : null" :loading="reading" :slow="readSlow" :retrying="readRetrying" :cached="!!doc"
-          :url="doc?.url || (selectedId ? base + '/pages/viewpage.action?pageId=' + selectedId : '')" @retry="read(selectedId,requestedVersion)" />
-        <p v-if="revisionError" class="conf-error" role="alert">{{ revisionError }}</p>
+          :url="doc?.url || (selectedId ? base + '/pages/viewpage.action?pageId=' + selectedId : '')" @retry="readContext === 'source' ? editDocument() : read(selectedId,requestedVersion)" />
+        <p v-if="localError" class="conf-error" role="alert">{{ localError }}</p>
+        <RequestNotice :error="revisionError" service="confluence" context="문서 최신 여부" :retry="doc ? checkLatest : undefined" :busy="checking" :cached="!!doc" />
         <div v-if="newer" class="conf-new-version" role="status">새 발행 버전 v{{ revision.latestPublishedVersion }}이 있습니다.<button class="btn" @click="read(doc.id, revision.latestPublishedVersion)">새 버전 보기</button></div>
         <p v-else-if="revision?.isLatest" class="conf-current" role="status">확인 시점의 최신 발행 버전입니다. {{ date(revision.checkedAt) }}</p>
         <div ref="reader" class="conf-reader" tabindex="0" aria-label="문서 본문" :aria-busy="reading">

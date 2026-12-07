@@ -110,8 +110,8 @@ def test_native_storage_edit_publish_render_preserves_macros_and_attachments(edi
     page.locator('.sl-item').filter(has=page.locator('.sl-k',has_text='/checkbox')).click()
     page.keyboard.insert_text('New task')
     page.get_by_role('button',name='발행',exact=True).click()
-    page.wait_for_function("() => document.querySelector('.cmt-ed-msg.solo') || [...document.querySelectorAll('.conf-document-body summary')].some(n=>n.textContent.includes('Updated details'))")
-    assert not page.locator('.cmt-ed-msg.solo').count(), page.locator('.cmt-ed-msg.solo').all_text_contents()
+    page.wait_for_function("() => document.querySelector('.conf-composer .request-notice') || [...document.querySelectorAll('.conf-document-body summary')].some(n=>n.textContent.includes('Updated details'))")
+    assert not page.locator('.conf-composer .request-notice').count(), page.locator('.conf-composer .request-notice').all_text_contents()
     page.locator('.conf-document-body summary',has_text='Updated details').wait_for(timeout=30000)
     updated=stored(page,base,cid)
     assert updated['version']['number']==2
@@ -154,7 +154,7 @@ def test_concurrent_revision_rejects_editor_overwrite_and_preserves_draft(editor
     latest=page.request.put(base+f'/api/confluence/pages/{cid}',headers={'Origin':base,'X-LTM-Confluence':'1'},data={'title':'Concurrent macro','body':'<p>Remote edit</p>','expected_version':1,'mutation_id':str(uuid.uuid4())})
     assert latest.ok,latest.text()
     page.get_by_role('button',name='발행',exact=True).click()
-    page.locator('.cmt-ed-msg.solo').wait_for()
+    page.locator('.conf-composer .request-notice[data-kind=validation]').wait_for()
     assert 'Remote edit' in stored(page,base,cid)['storage']
     assert editor.locator('[data-conf-macro="expand"]').count()==1
     assert all('409' in error for error in errors)

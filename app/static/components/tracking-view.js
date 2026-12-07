@@ -13,6 +13,7 @@ import TrackingBriefing from './tracking-briefing.js';
 import TrackingReferenceNav, { TrackingReferenceIcon } from './tracking-reference-nav.js';
 import TrackingReferenceDetail from './tracking-reference-detail.js';
 import referenceTemplate from './tracking-reference-template.js';
+import RequestNotice from './ui/RequestNotice.js';
 const readPreference = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (_) { return fallback; }
 };
@@ -22,10 +23,10 @@ const running = run => ['queued','running'].includes(run?.status);
 const basePath = '/api/tracking/runs';
 export default {
   name: 'TrackingView',
-  components: { TrackingBriefing, TrackingReferenceNav, TrackingReferenceDetail, TrackingReferenceIcon, TrackingSplitter },
+  components: { TrackingBriefing, TrackingReferenceNav, TrackingReferenceDetail, TrackingReferenceIcon, TrackingSplitter, RequestNotice },
   data() {
     return { ...dateRange(), options:{people:[],modules:[]}, optionsLoaded:false, optionsError:'', people:[],modules:[],personNames:{},
-      run:null,collectionState:null,recent:[],recentId:'',pending:false,resultPending:false,actionPending:'',error:'',pollError:'',query:'',highlightKind:'person',highlightValue:'',
+      run:null,collectionState:null,recent:[],recentId:'',pending:false,resultPending:false,actionPending:'',error:'',errorOperation:'read',errorRetry:null,pollError:'',query:'',highlightKind:'person',highlightValue:'',
       matchedOnly:false,mode:'report',closed:{},selectedId:'',selectedEventId:'',picker:'',pickerQuery:'',reportEvidenceOpen:false,
       ai:null,aiPending:false,aiError:'',active:true,scopeId:'',scopeClosed:{},evidenceSource:'row',hierarchyWidth:referenceNavWidth(),referenceNavWidth:referenceNavWidth(),reportScopeParentId:'',
       treeCollapsed:readPreference('ltm.tracking.treeCollapsed',false) === true,
@@ -288,7 +289,7 @@ export default {
       const results = await Promise.allSettled([api.readCached('/api/tracking/options'),api.readCached(historyPath)]);
       if (results[0].status === 'fulfilled') {
         this.applyOptions(results[0].value);
-      } else this.optionsError = results[0].reason?.message || '대상 목록을 불러오지 못했습니다.';
+      } else this.optionsError = results[0].reason || '대상 목록을 불러오지 못했습니다.';
       if (results[1].status === 'fulfilled') {
         this.recent = (results[1].value?.runs || []).map(trackingRunMetadata);
         if (!this.collectionRun && !this.pending && this.recent.length) {
@@ -296,7 +297,7 @@ export default {
           if (latest.status !== 'complete') this.adoptStatus(latest);
           else this.openRun(latest.id);
         }
-      } else this.error = results[1].reason?.message || '저장된 실행을 불러오지 못했습니다.';
+      } else { this.error = results[1].reason || '저장된 실행을 불러오지 못했습니다.'; this.errorOperation = 'read'; this.errorRetry = this.initialize; }
     },
     preset(name) { Object.assign(this,dateRange(name)); },
     togglePicker(kind) { this.picker = this.picker === kind ? '' : kind; this.pickerQuery = ''; },
@@ -363,7 +364,7 @@ export default {
       } catch (error) {
         if (!controller.signal.aborted && epoch === this._epoch && this.collectionRun?.id === id) {
           this._pollFailures = (this._pollFailures || 0) + 1;
-          this.pollError = error.message || '수집 상태를 확인하지 못했습니다.';
+          this.pollError = error;
         }
       } finally {
         if (this._pollController === controller) this._pollController = null;
@@ -394,7 +395,7 @@ export default {
         this.error = '';
         if (run.status === 'complete') this._finalLoadedId = id;
       } catch (error) {
-        if (!controller.signal.aborted && epoch === this._epoch) this.error = error.message || '저장된 결과를 열지 못했습니다.';
+        if (!controller.signal.aborted && epoch === this._epoch) { this.error = error; this.errorOperation = 'read'; this.errorRetry = () => this.loadResult(id); }
       } finally {
         if (this._resultController === controller) { this._resultController = null; this._resultFlight = null; this.resultPending = false; }
       }
@@ -414,7 +415,7 @@ export default {
         // report automatically; a saved run is an explicit result read.
         if (!running(state)) await this.loadResult(id,epoch,restore);
       }
-      catch (error) { if (epoch === this._epoch) this.error = error.message || '실행을 열지 못했습니다.'; }
+      catch (error) { if (epoch === this._epoch) { this.error = error; this.errorOperation = 'read'; this.errorRetry = () => this.openRun(id,restore); } }
       finally { if (epoch === this._epoch) this.pending = false; }
     },
     async collect() {
@@ -427,7 +428,7 @@ export default {
           this.adoptStatus(state);
           if (state.status === 'complete') await this.loadResult(state.id,epoch);
         }
-      } catch (error) { if (epoch === this._epoch) this.error = (error.message || '수집을 시작하지 못했습니다.') + (error.uncertain ? ' 최근 실행을 확인한 뒤 다시 시도하세요.' : ''); }
+      } catch (error) { if (epoch === this._epoch) { this.error = error; this.errorOperation = 'write'; this.errorRetry = null; } }
       finally { if (epoch === this._epoch) this.pending = false; }
     },
     async runAction(action) {
@@ -440,7 +441,7 @@ export default {
           if (state.status === 'complete' && this._finalLoadedId !== id) await this.loadResult(id,epoch);
         }
       }
-      catch (error) { if (epoch === this._epoch) { this.error = error.message || '실행 상태를 변경하지 못했습니다.'; this.schedulePoll(); } }
+      catch (error) { if (epoch === this._epoch) { this.error = error; this.errorOperation = 'write'; this.errorRetry = null; this.schedulePoll(); } }
       finally { if (epoch === this._epoch) { this.pending = false; this.actionPending = ''; } }
     },
     fold(row) { this.closed = {...this.closed,[row.id]:!this.closed[row.id]}; },
@@ -498,7 +499,7 @@ export default {
           this.run.metrics = stored.metrics;
         }
       }
-      catch (error) { if (this.run?.id === id && this._epoch === epoch) this.aiError = error.message || 'AI 요약을 만들지 못했습니다.'; }
+      catch (error) { if (this.run?.id === id && this._epoch === epoch) this.aiError = error; }
       finally { if (this.run?.id === id && this._epoch === epoch) this.aiPending = false; }
     },
     focusEvidence(id) { const event = this.run?.events?.find(event => event.id === id); if (event) this.selectEvent(event); },
