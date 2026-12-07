@@ -6,6 +6,12 @@ class AssigneeBody(BaseModel):
     assignee: str = ""
 
 
+class CloneBody(BaseModel):
+    summary: str
+    includeChildren: bool = False
+    clientMutationId: str
+
+
 class TransitionBody(BaseModel):
     id: str = ""
     targetStatusId: str = ""

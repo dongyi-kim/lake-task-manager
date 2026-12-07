@@ -234,11 +234,12 @@ class TicketCommands:
                               lambda: client.update_comment(key, comment_id, value))
         return client.add_comment(key, value, mutation_id=mutation_id)
 
-    def delete_ticket(self, key, mutation_id=None):
+    def delete_ticket(self, key, mutation_id=None, *, delete_subtasks=False):
         def write():
             _preflight_read(lambda: self.require_edit(key))
-            return self.client.delete_issue(key)
-        return self._once("delete", mutation_id, {"key": key}, write)
+            return self.client.delete_issue(key, delete_subtasks=True) if delete_subtasks else self.client.delete_issue(key)
+        payload = {"key": key, **({"deleteSubtasks": True} if delete_subtasks else {})}
+        return self._once("delete", mutation_id, payload, write)
 
     def attachment(self, key, filename, data, content_type=None, mutation_id=None):
         if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
