@@ -3,6 +3,7 @@ import { RequestPool } from "./requestPool.js";
 import { PriorityControls } from "./priorityControls.js";
 import { rememberDraftContext } from "./draftIdentity.js";
 import { createAuthRecovery } from "./apiAuth.js";
+import { responseFailure } from "./requestFailure.js";
 // api.js — 백엔드 리소스 호출 래퍼. 401 needLogin 을 전역 이벤트로 알린다(LoginOverlay 가 수신).
 // GET 응답을 URL 키로 memo(프로미스 캐시) → 탭 전환/중복요청 재fetch 방지. refresh() 에서 clear.
 // updated: 2026-07-09
@@ -44,11 +45,12 @@ const trackingControlPath = (path, method) => {
 };
 
 function authError(body, recovery) {
-  const error = new Error(recovery?.ok
+  const error = responseFailure(body, 401);
+  error.message = recovery?.ok
     ? "인증 연결을 복구했습니다. 입력은 보존되었습니다. 같은 내용으로 다시 시도하세요."
     : recovery && !recovery.needLogin
       ? "백그라운드 연결 확인이 아직 끝나지 않았습니다. 입력은 보존되며 잠시 후 다시 시도할 수 있습니다."
-      : (body && (body.detail || body.error)) || "인증이 만료되었습니다. 입력은 보존되며 로그인 후 다시 제출할 수 있습니다.");
+      : error.message;
   error.status = 401;
   error.needLogin = !!(body?.needLogin && (!recovery || recovery.needLogin));
   error.uncertain = !!body?.uncertain;
@@ -68,8 +70,7 @@ async function fetchWithAuth(path, options, waitForRecovery = fn => fn()) {
     try { b = await withinRequest(response.clone().json(), options.signal); }
     catch (error) { if (options.signal?.aborted) throw error; }
     if (b.service === "confluence") {
-      const error = new Error(b.error || "Confluence 인증을 확인해 주세요.");
-      error.status = 401; error.service = "confluence"; error.needLogin = !!b.needLogin;
+      const error = responseFailure(b, 401, "Confluence 인증을 확인해 주세요.");
       error.reason = b.reason || 'authentication';
       throw error;
     }
@@ -204,12 +205,7 @@ async function request(path, opts) {
         } finally { clearTimeout(retryTimer); }
         continue;
       }
-      const error = new Error((body && (body.error || body.detail)) || 'HTTP ' + r.status);
-      error.status = r.status;
-      error.code = body?.code; error.needLogin = !!body?.needLogin;
-      error.retryable = !!body?.retryable; error.uncertain = !!body?.uncertain;
-      error.reason = body?.reason; error.service = body?.service;
-      throw error;
+      throw responseFailure(body, r.status);
     }
     const revisionHeader = r.headers?.get?.('X-LTM-Policy-Revision');
     if (path !== '/api/prefs' && revisionHeader != null && Number(revisionHeader) !== policyRevision && !policyRefresh) {
@@ -278,7 +274,11 @@ async function streamNdjson(path, onEvent, signal) {
       await acquireConnection();
       arm();
     });
-    if (!response.ok) throw new Error("HTTP " + response.status);
+    if (!response.ok) {
+      let body = {};
+      try { body = await withinRequest(response.json(), ctl.signal); } catch (_) { /* Preserve the HTTP status. */ }
+      throw responseFailure(body, response.status);
+    }
     const decoder = new TextDecoder();
     let pending = "";
     const consume = (text) => {
@@ -290,7 +290,7 @@ async function streamNdjson(path, onEvent, signal) {
         const event = JSON.parse(line);
         if (event.type === "error") {
           throw event.needLogin ? authError(event, null)
-            : new Error(event.error || "Task 스트림을 불러오지 못했습니다.");
+            : responseFailure(event, event.status || 503, "Task 스트림을 불러오지 못했습니다.");
         }
         onEvent(event);
       }
