@@ -5,6 +5,10 @@
   border: 0; border-bottom: 1px solid var(--border-hi); background: var(--panel); }
 body { padding-top: var(--connection-notice-height, 0px); }
 header.top { top: var(--connection-notice-height, 0px); }
+body .tkt-page, body .wrap.wrap-confluence { height: calc(100dvh - var(--connection-notice-height, 0px)); }
+body .tracking-reference { height: calc(100dvh - 46px - var(--connection-notice-height, 0px)); }
+body .conf-compact .conf-panel { top: var(--connection-notice-height, 0px);
+  height: calc(100dvh - var(--connection-notice-height, 0px)); }
 body .tkt-ov, body .tkt-ov.expanded, body .nk-ov, body .trx-ov, body .blk-ov, body .ticket-action-overlay {
   padding-top: calc(40px + var(--connection-notice-height, 0px));
 }
