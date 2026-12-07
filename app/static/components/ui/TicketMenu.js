@@ -8,26 +8,25 @@
 //   담당자(되돌리기 쉬움) → 상태·삭제(무겁거나 못 되돌림) → 편의(아무것도 안 바꿈).
 // 파괴적인 항목이 손가락이 먼저 가는 자리에 있으면 안 된다.
 //
-// 권한: 상태 변경·삭제는 **내 티켓(담당/보고)이거나 매니저**일 때만 연다. 남의 티켓 상태를
-// 아무나 바꾸면 협업이 아니라 사고다. 서버도 같은 규칙으로 막는다(숨김은 접근 제어가 아니다).
+// 권한은 Jira의 실제 응답으로 확인한다. 로컬 담당자/보고자 비교로 작업을 숨기지 않는다.
 import { api } from "../../lib/api.js";
 import { statusLabel } from "../../lib/colors.js";
 import Avatar from "./Avatar.js";
 import NewChildDialog from "./NewChildDialog.js";
 import TransitionDialog from "./TransitionDialog.js";
 import UserPickDialog from "./UserPickDialog.js";
-import { confirmBox } from "../../lib/confirm.js";
+import TicketActionDialog from "./TicketActionDialog.js";
 import { confirmDoneDespiteOpenSubs } from "../../lib/doneGuard.js";
 
 export default {
   name: "TicketMenu",
-  components: { Avatar, NewChildDialog, TransitionDialog, UserPickDialog },
+  components: { Avatar, NewChildDialog, TransitionDialog, UserPickDialog, TicketActionDialog },
   data() {
     return { open: false, x: 0, y: 0, key: "", info: null, err: "",
-             picked: null, pickUser: false, addChild: false, busy: "" };
+             picked: null, pickUser: false, addChild: false, action: "", busy: "" };
   },
   computed: {
-    mayEdit() { return !!(this.info && this.info.mayEdit); },
+    mayEdit() { return this.info?.mayEdit !== false; },
     childTypes() { return (this.info && this.info.childTypes) || []; },
     isEpic() { return !!this.info && this.info.type === "Epic"; },
     assigneeId() { return (this.info && this.info.assigneeId) || ""; },
@@ -48,15 +47,16 @@ export default {
     document.addEventListener("contextmenu", this._onCtx = (e) => {
       const a = e.target.closest && e.target.closest(".tkt[data-key]");
       if (!a) return;                       // 티켓 위가 아니면 브라우저 기본 메뉴를 그대로 둔다
+      this._contextTarget = a;
       e.preventDefault();
       this.openAt(e.clientX, e.clientY, a.getAttribute("data-key"));
     });
     document.addEventListener("click", this._onDoc = () => {
-      if (!this.picked && !this.pickUser && !this.addChild) this.open = false;
+      if (!this.picked && !this.pickUser && !this.addChild && !this.action) this.open = false;
     });
     document.addEventListener("keydown", this._onEsc = (e) => {
       if (e.key !== "Escape") return;
-      if (this.addChild) return;   // 하위 만들기 창은 스스로 Esc 를 처리한다(입력 중 내용 보호)
+      if (this.addChild || this.action) return; // 입력 창이 Esc와 초안을 처리한다.
       this.open = false; this.picked = null; this.pickUser = false;
     });
   },
@@ -66,6 +66,14 @@ export default {
     document.removeEventListener("keydown", this._onEsc);
   },
   methods: {
+    fitMenu() {
+      this.$nextTick(() => {
+        const box = this.$refs.menu?.getBoundingClientRect();
+        if (!box || !this.open) return;
+        this.x = Math.max(8, Math.min(this.x, window.innerWidth - box.width - 8));
+        this.y = Math.max(8, Math.min(this.y, window.innerHeight - box.height - 8));
+      });
+    },
     stLabel(s) { return statusLabel(s); },
     /** 상태 전이 선택 — 완료로 보내는데 미완료 하위가 있으면 먼저 확인(도네가드) 후 진행. */
     async pickTransition(t) {
@@ -74,39 +82,38 @@ export default {
       this.picked = t;
     },
     openAt(x, y, key) {
+      const sequence = this._sequence = (this._sequence || 0) + 1;
       // 화면 밖으로 나가지 않게 — 아래/오른쪽 끝에서 열면 메뉴가 잘린다.
       this.x = Math.min(x, window.innerWidth - 250);
       this.y = Math.min(y, Math.max(8, window.innerHeight - 330));
       this.key = key; this.open = true; this.info = null; this.err = ""; this.busy = "";
+      this.pickUser = false; this.picked = null; this.addChild = false;
+      this.fitMenu();
       // 메뉴에 필요한 것(요약·권한·전이)을 **한 번에** 받는다 — 왕복이 셋이면 prod 의 단일
       // 상류 큐에서 그만큼 늦고, 그 사이 메뉴가 반쯤 빈 채로 떠 있다.
       api.ticketMenu(key)
-        .then((r) => { this.info = r || {}; })
-        .catch((e) => { this.err = (e && e.message) || "불러오지 못했습니다."; this.info = {}; });
+        .then((r) => { if (sequence === this._sequence) this.info = r || {}; })
+        .catch((e) => { if (sequence === this._sequence) { this.err = (e && e.message) || "불러오지 못했습니다."; this.info = {}; } })
+        .finally(() => { if (sequence === this._sequence) this.fitMenu(); });
     },
-    changed() {
+    changed(key = this.key) {
       // 바뀐 티켓만 화면에 반영한다(뷰가 스스로 조용히 다시 받는다).
-      window.dispatchEvent(new CustomEvent("ticket-changed", { detail: { key: this.key } }));
+      window.dispatchEvent(new CustomEvent("ticket-changed", { detail: { key } }));
     },
     /** 우클릭 → 하위 만들기 완료 — 부모 기준으로 화면 갱신(하위 목록·진척이 부모에 달려 있다). */
     onChildCreated() { this.addChild = false; this.changed(); },
     async run(what, fn) {
+      const key = this.key, sequence = this._sequence;
       this.busy = what; this.err = "";
-      try { await fn(); this.open = false; this.changed(); }
-      catch (e) { this.err = (e && e.message) || "실패했습니다."; }
-      finally { this.busy = ""; }
+      try { await fn(key); if (sequence === this._sequence) this.open = false; this.changed(key); }
+      catch (e) { if (sequence === this._sequence) { this.open = true; this.err = (e && e.message) || "실패했습니다."; } }
+      finally { if (sequence === this._sequence) this.busy = ""; }
     },
-    assignTo(id) { return this.run("assign", () => api.setAssignee(this.key, id)); },
+    assignTo(id) { return this.run("assign", key => api.setAssignee(key, id)); },
     onPickUser(u) { this.pickUser = false; this.assignTo(u.id); },
     removeAssignee() { return this.assignTo(""); },
-    async del() {
-      // 되돌릴 수 없다 — 티켓 번호와 제목을 보여 주고 확인을 받는다.
-      const t = this.info && this.info.summary ? "\n\n" + this.info.summary : "";
-      // 앱 창에서 window.confirm 은 사람에게 뜨지도 않고 false 로 돌아온다(자동 거절).
-      if (!await confirmBox(this.key + " 을(를) 삭제합니다. 되돌릴 수 없습니다." + t,
-                            { okLabel: "삭제", danger: true })) return;
-      return this.run("del", () => api.deleteTicket(this.key));
-    },
+    selectAction(action) { this.open = false; this.action = action; },
+    closeAction() { this.action = ''; this.$nextTick(() => this._contextTarget?.focus()); },
     /** 기본 브라우저로 연다 — 앱 창은 Playwright Chromium 이라 window.open 이면 탭·즐겨찾기도
      *  없는 자동화 창이 또 뜬다. 서버가 로컬에서 도니 OS 기본 브라우저를 띄우게 한다.
      *  실패하면(서버가 못 열면) 그때 창을 연다 — 아무것도 안 열리는 것보단 낫다. */
@@ -126,19 +133,19 @@ export default {
   },
   template: `
   <div>
-    <div v-if="open" class="tkmenu" :style="{ left: x + 'px', top: y + 'px' }" @click.stop>
+    <div v-if="open" ref="menu" class="tkmenu" :style="{ left: x + 'px', top: y + 'px' }" @click.stop>
       <div class="tkm-h">
         <b>{{ key }}</b>
         <span v-if="info && info.status" class="tkm-st">{{ stLabel(info.status) }}</span>
       </div>
       <div v-if="!info" class="tkm-loading">불러오는 중…</div>
-      <template v-else>
+      <template v-if="key">
         <!-- 1. 담당자 — 되돌리기 쉬우므로 맨 위 -->
         <div class="tkm-g">담당자</div>
-        <button class="tkm-i" :disabled="!mayEdit || !!busy" @click="pickUser = true">
+        <button class="tkm-i" aria-label="담당자 변경" :disabled="!mayEdit || !!busy" @click="pickUser = true">
           <span class="tkm-ic">👤</span>담당자 변경…
         </button>
-        <button class="tkm-i" :disabled="!mayEdit || isMine || !!busy" @click="assignTo(meId)">
+        <button class="tkm-i" :disabled="!mayEdit || !meId || isMine || !!busy" @click="assignTo(meId)">
           <span class="tkm-ic">🙋</span>담당자 나로 지정
           <em v-if="isMine">이미 나</em>
         </button>
@@ -165,10 +172,11 @@ export default {
             <em v-if="t.hasScreen" title="추가 입력이 필요합니다">…</em>
           </button>
           <div v-if="!transitions.length" class="tkm-note">가능한 전이가 없습니다.</div>
-          <button class="tkm-i danger" :disabled="!!busy" @click="del">
-            <span class="tkm-ic">🗑</span>티켓 삭제
-          </button>
         </template>
+
+        <div class="tkm-g">티켓 작업</div>
+        <button class="tkm-i" :disabled="!!busy" @click="selectAction('clone')">티켓 복제</button>
+        <button class="tkm-i danger" :disabled="!!busy || !mayEdit" @click="selectAction('delete')">티켓 삭제</button>
 
         <!-- 3. 편의 — 아무것도 바꾸지 않는다 -->
         <div class="tkm-g">편의</div>
@@ -183,6 +191,8 @@ export default {
 
     <UserPickDialog v-if="pickUser" :ticket="key" :current="assigneeId"
                     @close="pickUser = false" @pick="onPickUser" />
+    <TicketActionDialog v-if="action" :key="action + key" :ticket-key="key" :summary="info?.summary || ''"
+                        :action="action" @close="closeAction" />
     <TransitionDialog v-if="picked" :ticket="key" :transition="picked"
                       @close="picked = null" @done="picked = null; changed()" />
     <NewChildDialog v-if="addChild" :parent="key" :is-epic="isEpic" :types="childTypes"

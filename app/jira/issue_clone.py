@@ -65,13 +65,14 @@ def _plan(client, key, summary, include_children, operation, actor):
     main = ['summary', 'description', 'project', 'issuetype', 'priority', 'assignee', 'duedate',
             'components', 'labels', 'parent'] + [field for field in custom if field]
     projection = ','.join(main + ['subtasks'])
+    metadata = {}
     def snapshot(source_key, supplied=None):
         def read():
             raw = supplied if supplied is not None else client.provider.get_json(
                 '/rest/api/2/issue/' + quote(source_key, safe=''), params={'fields': projection})
             if not isinstance(raw, dict) or raw.get('key') != source_key:
                 raise UpstreamUnavailable('복제할 원본 식별자를 확인할 수 없습니다.')
-            return _node(client, raw, main, summary if source_key == key else None)
+            return _node(client, raw, main, summary if source_key == key else None, metadata)
         result = client._mutation_receipts.execute(
             kind='issue-clone-source', mutation_id=_id(operation, source_key),
             payload={'source': source_key, 'actor': actor}, write=read,
@@ -114,10 +115,13 @@ def _plan(client, key, summary, include_children, operation, actor):
     return plan
 
 
-def _node(client, row, main, summary):
+def _node(client, row, main, summary, metadata):
     source = _source_fields(row)
     project = source['project']['key']
-    meta = client.create_fields(source['issuetype']['name'], strict=True, project_key=project)
+    scope = (project, source['issuetype']['name'])
+    if scope not in metadata:
+        metadata[scope] = client.create_fields(scope[1], strict=True, project_key=project)
+    meta = metadata[scope]
     fields = {name: deepcopy(source[name]) for name in main if name in meta and name in source}
     fields.update(project={'key': project}, issuetype={'name': source['issuetype']['name']}, summary=summary or source['summary'])
     for name in ('priority', 'assignee'):

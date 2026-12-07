@@ -2,6 +2,28 @@
  * description 내부 태그는 app/htmlsafe.py allowlist(p/ul/ol/table/pre/code/blockquote/div.panel·callout/img/a/h*)만. */
 
 .tkt { cursor: pointer; }
+.ticket-actions-button { position: relative; flex: none; }
+.ticket-actions-menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 160px;
+  padding: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+  box-shadow: var(--shadow); z-index: 20; }
+.ticket-action-overlay { position: fixed; inset: 0; z-index: 12000; display: grid; place-items: center;
+  padding: 20px; background: rgba(17,20,28,.5); }
+.ticket-action-dialog { width: min(520px,100%); max-height: calc(100dvh - 40px); overflow: auto;
+  padding: 22px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text);
+  box-shadow: var(--shadow); font-size: 14px; line-height: 1.6; word-break: keep-all; overflow-wrap: anywhere; }
+.ticket-action-dialog header { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+.ticket-action-dialog h2 { margin: 0; font-size: 18px; }
+.ticket-action-dialog header span { flex: 1; color: var(--muted); }
+.ticket-action-dialog label { display: flex; align-items: center; gap: 8px; margin: 14px 0; }
+.ticket-action-dialog .ticket-action-title { display: grid; gap: 6px; }
+.ticket-action-title input { width: 100%; box-sizing: border-box; padding: 9px; border: 1px solid var(--border-hi);
+  border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
+.ticket-action-dialog footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+.ticket-action-dialog footer span { flex: 1; font-size: 12px; }
+.ticket-action-dialog .action-submit { background: var(--accent); color: #fff; }
+.ticket-action-dialog .action-submit.danger { background: var(--danger); }
+.ticket-action-error { border: 1px solid var(--border-hi); border-left: 3px solid var(--warn);
+  background: var(--panel-2); padding: 12px; border-radius: 6px; overflow-wrap: anywhere; }
 .tkt:hover { text-decoration: underline; }
 
 /* ── 오버레이 + 다이얼로그 ── */
