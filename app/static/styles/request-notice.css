@@ -1,0 +1,46 @@
+/* Shared contextual failure notice. All colors follow the active application theme. */
+.request-notice {
+  display: flex; align-items: flex-start; gap: 10px;
+  min-width: 0; margin: 12px 0; padding: 14px 16px;
+  border: 1px solid var(--border-hi); border-radius: 8px;
+  background: var(--panel); color: var(--text);
+  font-size: 13px; line-height: 1.6; text-align: left;
+  word-break: keep-all; overflow-wrap: anywhere;
+}
+.request-notice-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: 0 0 20px; height: 20px; margin-top: 2px;
+  border: 1px solid var(--border-hi); border-radius: 50%;
+  color: var(--muted); font-weight: 700;
+}
+.request-notice-body { min-width: 0; flex: 1; }
+.request-notice-title { display: block; color: var(--text); font-size: 13px; font-weight: 650; }
+.request-notice p { margin: 4px 0 0; color: var(--muted); }
+.request-notice .request-notice-cached { color: var(--muted-2); }
+.request-notice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.request-notice button {
+  min-height: 36px; padding: 6px 12px; border: 1px solid var(--border-hi);
+  border-radius: 6px; background: var(--panel); color: var(--text);
+  font: inherit; line-height: 1.4; cursor: pointer; white-space: normal;
+}
+.request-notice button:hover { background: var(--panel-2); }
+.request-notice button:disabled { cursor: wait; opacity: .65; }
+.request-notice button:focus-visible, .request-notice summary:focus-visible,
+.request-notice pre:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.request-notice-details { margin-top: 10px; color: var(--muted); }
+.request-notice-details summary { width: fit-content; padding: 3px 0; cursor: pointer; }
+.request-notice-details[open] summary { margin-bottom: 6px; }
+.request-notice-details button { font-size: 12px; }
+.request-notice-copy { display: inline-block; margin: 4px 0 4px 8px; font-size: 12px; }
+.request-notice-details pre {
+  max-height: 180px; overflow: auto; margin: 8px 0 0; padding: 10px;
+  border: 1px solid var(--border); border-radius: 5px;
+  background: var(--panel-2); color: var(--muted);
+  font-size: 12px; line-height: 1.5; white-space: pre-wrap;
+  word-break: keep-all; overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .request-notice { padding: 12px; gap: 8px; }
+  .request-notice button { min-height: 44px; }
+  .request-notice-details summary { min-height: 44px; display: list-item; align-content: center; }
+}
