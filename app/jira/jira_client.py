@@ -3642,7 +3642,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
         except Exception:
             return self.issue_types()
 
-    def create_fields(self, issue_type, *, strict=False):
+    def create_fields(self, issue_type, *, strict=False, project_key=None):
         """이 project·issue type에서 **생성 시 실제로 설정 가능한** field metadata.
 
         custom field id는 Jira instance마다 다르다. `/field`의 전역 목록에 존재한다는 이유만으로
@@ -3650,6 +3650,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
         ``cannot be set``으로 거절한다. 따라서 `createmeta`의 issue type별 fields만 신뢰한다.
         """
         itype = (issue_type or "").strip()
+        project_key = project_key or self.s.project_key
         if not itype:
             if strict:
                 raise ValueError("생성할 실제 issue_type 이름이 필요합니다.")
@@ -3658,7 +3659,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
         def do():
             data = self.provider.get_json(
                 "/rest/api/2/issue/createmeta",
-                params={"projectKeys": self.s.project_key, "issuetypeNames": itype,
+                params={"projectKeys": project_key, "issuetypeNames": itype,
                         "expand": "projects.issuetypes.fields"}) or {}
             if not isinstance(data, dict):
                 raise UpstreamUnavailable("Jira 생성 항목 응답이 불완전합니다.")
@@ -3666,7 +3667,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
             if strict and not isinstance(projects, list):
                 raise UpstreamUnavailable("Jira 생성 항목 응답이 불완전합니다.")
             projects = projects or []
-            project = next((p for p in projects if (p.get("key") or "") == self.s.project_key),
+            project = next((p for p in projects if (p.get("key") or "") == project_key),
                            projects[0] if not strict and len(projects) == 1 else None)
             if not project:
                 if strict:
@@ -3681,7 +3682,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
                 raise UpstreamUnavailable("해당 issue_type의 Jira 생성 항목을 확인할 수 없습니다.")
             return fields or {}
 
-        ck = f"createmeta:{self.env}:{self.s.project_key}:{itype.casefold()}"
+        ck = f"createmeta:{self.env}:{project_key}:{itype.casefold()}"
         try:
             if strict:
                 # Older display entries may be empty or use another sole type as fallback.
@@ -3852,6 +3853,15 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
                 fields[self.s.epic_link_field_id] = parent_key
             else:
                 fields["parent"] = {"key": parent_key}
+        return self._create_issue_fields(fields, parent_key=parent_key, mutation_id=mutation_id,
+                                         before_write=before_write, write_fence=write_fence)
+
+    def clone_ticket(self, key, summary, include_children, mutation_id):
+        from app.jira.issue_clone import clone_ticket
+        return clone_ticket(self, key, summary, include_children, mutation_id)
+
+    def _create_issue_fields(self, fields, *, parent_key=None, mutation_id=None,
+                             before_write=None, write_fence=None):
         # Resolve identity before the durable receipt is created. A response-lost create can only
         # be attributed safely when Jira's creator matches this authenticated actor.
         mutation_actor, _existing_receipt = self._mutation_actor_for(
@@ -3891,7 +3901,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
             kind="issue-create", mutation_id=mutation_id,
             payload={"fields": fields, "actor": mutation_actor}, write=write,
             reconcile=lambda receipt: reconcile_created_issue(
-                self.provider, self.s.project_key, fields,
+                self.provider, (fields.get("project") or {}).get("key") or self.s.project_key, fields,
                 getattr(self.s, "epic_link_field_id", ""), receipt, mutation_actor),
             after_success=after_success,
             recover_inflight=validate_result,
@@ -5174,19 +5184,29 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
             "assignee", key, changed_fields=("assignee",)))
         return {"ok": True}
 
-    def delete_issue(self, key):
+    def delete_issue(self, key, *, delete_subtasks=False):
         """티켓 삭제. 되돌릴 수 없다 — 호출부(라우트/화면)가 확인을 받는다."""
         # 삭제 후에는 Jira에서 계보를 복구할 수 없다. 관계 membership을 정확히 비우기 위해
         # 성공 전 캐시/경량 조회로 parent와 Epic을 확보한다(실패 시에는 아무 캐시도 건드리지 않음).
         parent_key, epic_key = self._lineage_of(key)
         if parent_key and not epic_key:
             _unused_parent, epic_key = self._lineage_of(parent_key)
-        self.provider.delete(f"/rest/api/2/issue/{key}")
+        child_keys = []
+        if delete_subtasks:
+            raw = self.provider.get_json(f"/rest/api/2/issue/{key}", params={"fields": "subtasks"})
+            children = (raw.get("fields") or {}).get("subtasks")
+            if not isinstance(children, list) or any(not child.get("key") for child in children):
+                raise ValueError("하위 티켓의 삭제 범위를 확인하지 못했습니다.")
+            child_keys = [child['key'] for child in children]
+        self.provider.delete(f"/rest/api/2/issue/{key}", **({"params": {"deleteSubtasks": "true"}} if delete_subtasks else {}))
         # 이 티켓의 캐시를 전부 버린다. 살아 있으면 지워진 티켓이 목록에 계속 남는다.
         for pre in ("issue", "issueL", "issueview", "comments", "attachments", "documents",
                     "remotelinks", "timeline", "changelog", "children", "related",
                     "siblings", "ancestors"):
-            self.cache.forget(f"{pre}:{self.env}:{key}")
+            for target in [key, *child_keys]:
+                self.cache.forget(f"{pre}:{self.env}:{target}")
+        for child_key in child_keys:
+            self._record_mutation(MutationEvent("delete", child_key, parent_key=key, epic_key=epic_key))
         self.cache.forget(f"epicmeta:{self.env}:{key}")
         self._invalidate_direct_child_views(key, membership=True)
         self._invalidate_direct_child_views(parent_key, membership=True)
@@ -5197,7 +5217,7 @@ class JiraClient(JiraIdentityMixin, JiraMediaMixin, JiraWorkloadMixin):
         self._invalidate_people_views()   # 삭제된 티켓이 담당자 워크로드/활동에 계속 잡히지 않게
         self._record_mutation(MutationEvent(
             "delete", key, parent_key=parent_key, epic_key=epic_key))
-        return {"ok": True}
+        return {"ok": True, "deletedKeys": [key, *child_keys]}
 
     def ticket_view(self, key, fresh=False, *, detail="full", include_description=None,
                     include_comments=False):

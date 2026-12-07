@@ -11,7 +11,7 @@ from fastapi import APIRouter, File, Form, UploadFile
 from fastapi.responses import JSONResponse
 from app.services.ticket_models import (
     AssigneeBody, TransitionBody, FieldsBody, ChildBody, TaskBody, BulkBody, BulkUpdateBody,
-    BulkCommentBody, EpicBody, EpicLinkBody, LinkBody, DocumentBody,
+    BulkCommentBody, EpicBody, EpicLinkBody, LinkBody, DocumentBody, CloneBody,
 )
 from app.services.ticket_commands import CommandError, TicketCommands
 from app.services.bulk_ui_context import (BulkCreateBody, BulkCreateFence,
@@ -79,12 +79,28 @@ def build_ticket_command_router(*, get_client, settings, may_edit, require_edit,
         return JSONResponse(get_client().set_assignee(key, body.assignee.strip()))
 
     @router.delete("/api/ticket/{key}")
-    def api_delete_ticket(key: str, clientMutationId: str = ""):
+    def api_delete_ticket(key: str, clientMutationId: str = "", deleteSubtasks: bool = False):
         try:
-            return JSONResponse(commands.delete_ticket(key, clientMutationId or None))
+            return JSONResponse(commands.delete_ticket(key, clientMutationId or None, delete_subtasks=deleteSubtasks))
         except (PermissionDenied, SessionExpired, UpstreamUnavailable):
             raise
         except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=400)
+
+    @router.post("/api/ticket/{key}/clone")
+    def api_clone_ticket(key: str, body: CloneBody):
+        from app.jira.issue_clone import ClonePartialFailure
+        try:
+            return JSONResponse(get_client().clone_ticket(
+                key, body.summary, body.includeChildren, body.clientMutationId))
+        except ClonePartialFailure as exc:
+            return JSONResponse({'ok': False, 'error': str(exc), 'detail': str(exc.cause),
+                'code': 'clone_incomplete', 'partial': True, 'uncertain': True,
+                'created': exc.created, 'total': exc.total, 'retryable': True,
+                'clientMutationId': body.clientMutationId, 'needLogin': exc.status == 401}, status_code=exc.status)
+        except (PermissionDenied, SessionExpired, UpstreamUnavailable):
+            raise
+        except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=400)
 
     @router.get("/api/timetracking")
