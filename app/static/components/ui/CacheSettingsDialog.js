@@ -1,4 +1,5 @@
 import { api } from '../../lib/api.js';
+import RequestNotice from './RequestNotice.js';
 
 const FIELDS = [
   ['metadataDisplaySeconds', 'Epic 이름·프로필 사진 보존 기간', '일', 86400, 365, 30],
@@ -11,15 +12,19 @@ const FIELDS = [
 ];
 export default {
   name: 'CacheSettingsDialog', emits: ['close'],
-  data: () => ({ fields: FIELDS, values: {}, loading: true, busy: false, error: '', saved: '' }),
-  mounted() {
-    api.prefs().then(p => { for (const [key, , , unit] of FIELDS) this.values[key] = p.cachePolicy[key] / unit; })
-      .catch(e => { this.error = e.message; }).finally(() => { this.loading = false; });
-  },
+  components: { RequestNotice },
+  data: () => ({ fields: FIELDS, values: {}, loading: true, busy: false, error: '', requestError: null, errorOperation: 'read', saved: '' }),
+  mounted() { this.load(); },
   methods: {
+    async load() {
+      this.loading = true; this.requestError = null; this.errorOperation = 'read';
+      try { const p = await api.prefs(); for (const [key, , , unit] of FIELDS) this.values[key] = p.cachePolicy[key] / unit; }
+      catch (e) { this.requestError = e; }
+      finally { this.loading = false; }
+    },
     defaults() { for (const [key, , , , , value] of FIELDS) this.values[key] = value; this.saved = ''; },
     async save() {
-      this.error = ''; this.saved = '';
+      this.error = ''; this.requestError = null; this.saved = '';
       const policy = {};
       for (const [key, label, , unit, max] of FIELDS) {
         const n = Number(this.values[key]);
@@ -32,8 +37,9 @@ export default {
         this.error = 'Epic 이름·프로필 사진 보존 기간은 갱신 간격 이상이어야 합니다.'; return;
       }
       this.busy = true;
+      this.errorOperation = 'write';
       try { await api.setPrefs({ cachePolicy: policy }); this.saved = '저장했습니다. 현재 화면부터 적용됩니다.'; }
-      catch (e) { this.error = e.message; }
+      catch (e) { this.requestError = e; }
       finally { this.busy = false; }
     },
   },
@@ -43,7 +49,9 @@ export default {
       <h2 id="cache-settings-title">캐시 설정</h2>
       <p>저장된 내용을 먼저 표시하고, 갱신 간격이 지난 데이터는 뒤에서 확인합니다.</p>
       <p v-if="loading">설정 불러오는 중…</p>
-      <form v-else @submit.prevent="save">
+      <RequestNotice :error="requestError" service="app" context="캐시 설정" :operation="errorOperation"
+                     :retry="errorOperation === 'read' ? load : undefined" :busy="loading || busy" />
+      <form v-if="!loading" @submit.prevent="save">
         <label v-for="f in fields" :key="f[0]" style="display:flex; align-items:center; gap:8px; margin:16px 0">
           <span style="flex:1">{{ f[1] }}</span>
           <input type="number" min="1" :max="f[4]" step="1" required v-model.number="values[f[0]]"

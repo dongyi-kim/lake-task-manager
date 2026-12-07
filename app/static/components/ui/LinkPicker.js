@@ -8,6 +8,8 @@
 import { api } from "../../lib/api.js";
 import { createTypeahead } from "../../lib/typeahead.js";
 import TypeBadge from "./TypeBadge.js";
+import RequestNotice from "./RequestNotice.js";
+import { responseFailure } from "../../lib/requestFailure.js";
 import { fromBackdrop } from "../../lib/backdrop.js";
 import { hydrateRecent, recentItems } from "../../lib/recent.js";
 
@@ -15,7 +17,7 @@ const _URL_RE = /^https?:\/\/\S+$/i;
 
 export default {
   name: "LinkPicker",
-  components: { TypeBadge },
+  components: { TypeBadge, RequestNotice },
   props: {
     mode: { type: String, default: "jira" },        // jira | confluence
     excludeKeys: { type: Array, default: () => [] },  // 이미 걸린 티켓(중복 방지)
@@ -23,7 +25,7 @@ export default {
     // 글 안에 **넣기만** 할 때(에디터 '/jira' '/confluence'). 링크 '관계'를 묻지 않는다 —
     // 관계는 티켓끼리의 issue link 개념이라 문장 속 참조에는 의미가 없다.
     insert: Boolean,
-    err: { type: String, default: "" },
+    err: { type: [Object, String], default: "" },
   },
   emits: ["close", "pick"],
   data() {
@@ -83,7 +85,7 @@ export default {
   created() {
     this._ta = createTypeahead(
       (q) => api.search(q, "all", this.isJira ? "jira" : "confluence")
-               .catch((e) => ({ error: e.message || "검색 실패" })),
+               .catch((e) => ({ error: e })),
       { minLen: 2, cacheMs: 12000, emptyValue: { jira: { items: [] }, confluence: { items: [] } },
         shouldCache: (r) => {
           if (!r || r.error) return false;
@@ -128,19 +130,22 @@ export default {
     run() {
       const q = this.q.trim();
       if (!q || this.rawUrl) {
-        this._ta.cancel(); this.items = []; this.loading = false;
+        this._ta.cancel(); this.items = []; this.loading = false; this.serr = "";
         this.active = this.recentItems.length ? 0 : -1;   // 최근 목록으로 돌아가면 첫 항목 선택
         return;
       }
       this.loading = true; this.serr = "";
-      this._ta.run(q).then((r) => {
+      return this._ta.run(q).then((r) => {
         if (r === null) return;                 // 낡은 응답 — 버린다
         this.loading = false;
-        if (r && r.error) { this.serr = r.error; this.items = []; return; }
+        if (r && r.error) { this.serr = r.error; if (this._itemsQuery !== q) this.items = []; return; }
         const src = (this.isJira ? (r || {}).jira : (r || {}).confluence) || {};
         const skip = new Set((this.excludeKeys || []).map((k) => String(k).toUpperCase()));
-        this.items = (src.items || []).filter((it) => !this.isJira || !skip.has((it.key || "").toUpperCase()));
-        this.serr = src.error || "";
+        if (!src.error || src.items?.length || this._itemsQuery !== q) {
+          this.items = (src.items || []).filter((it) => !this.isJira || !skip.has((it.key || "").toUpperCase()));
+        }
+        this._itemsQuery = q;
+        this.serr = src.error ? (typeof src.error === 'object' ? src.error : responseFailure(src, src.status, src.error)) : "";
         this.active = this.items.length ? 0 : -1;
       });
     },
@@ -204,15 +209,15 @@ export default {
       <button class="lp-add" :disabled="busy" @click="pickUrl">이 URL 첨부</button>
     </div>
 
-    <div v-if="err" class="lp-err">{{ err }}</div>
-    <div v-else-if="serr" class="lp-err">{{ serr }}</div>
+    <RequestNotice v-if="err" :error="err" service="jira" context="관련 항목 추가" operation="write" :busy="busy" />
+    <RequestNotice v-else :error="serr" :service="mode" context="관련 항목 검색" :retry="run" :busy="loading" />
 
     <div v-if="!rawUrl" class="lp-list">
       <div v-if="showingRecent" class="lp-sec">최근 조회한 {{ isJira ? '티켓' : '문서' }}</div>
       <div v-else-if="!q.trim()" class="lp-hint">
         {{ isJira ? '번호나 제목 일부를 입력하세요.' : '제목 일부를 입력하거나 문서 URL 을 붙여넣으세요.' }}
       </div>
-      <div v-else-if="!shown.length && !loading" class="lp-hint">결과 없음</div>
+      <div v-else-if="!shown.length && !loading && !serr" class="lp-hint">결과 없음</div>
       <div v-for="(it, i) in shown" :key="isJira ? it.key : ('c'+i)" class="lp-item"
            :class="{ active: active === i }" @mousemove="active = i" @click="choose(it)">
         <!-- [타입] [번호] [제목] - [상태] — 타입은 뱃지로 -->

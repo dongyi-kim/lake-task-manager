@@ -1,13 +1,15 @@
 import { api } from "../../lib/api.js";
+import RequestNotice from "./RequestNotice.js";
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
 export default {
   name: "WorkspaceAdminDialog",
+  components: { RequestNotice },
   emits: ["close"],
   data() {
     return { tab: "wbs", revision: "", projectKey: "", tasks: [], people: [],
-      baseline: { wbs: "", people: "" }, loaded: false, busy: "", error: "", notice: "" };
+      baseline: { wbs: "", people: "" }, loaded: false, busy: "", error: "", requestError: null, errorOperation: "read", notice: "" };
   },
   computed: {
     modules() { return [...new Set([...this.people.map((row) => row.module), ...this.tasks.map((task) => task.module)])].filter(Boolean); },
@@ -46,19 +48,19 @@ export default {
     async load() {
       if (this.busy) return;
       const request = ++this._request;
-      this.busy = "load"; this.error = ""; this.notice = "";
+      this.busy = "load"; this.error = ""; this.requestError = null; this.errorOperation = "read"; this.notice = "";
       try {
         const state = await api.raw("/api/workspace/config");
         if (this._alive && request === this._request) this.accept(state);
       } catch (error) {
-        if (this._alive && request === this._request) this.error = error.message || "설정을 불러오지 못했습니다.";
+        if (this._alive && request === this._request) this.requestError = error;
       } finally {
         if (this._alive && request === this._request) this.busy = "";
       }
     },
     setTab(tab) {
       this.tab = tab;
-      this.error = ""; this.notice = "";
+      this.error = ""; this.requestError = null; this.notice = "";
     },
     addTask() {
       this.tasks.push({ id: "wbs-" + crypto.randomUUID(), module: this.modules[0] || "",
@@ -95,7 +97,7 @@ export default {
     async save(kind) {
       if (this.busy || !this.loaded) return;
       const request = ++this._request;
-      this.error = ""; this.notice = "";
+      this.error = ""; this.requestError = null; this.errorOperation = "write"; this.notice = "";
       try {
         const body = { revision: this.revision,
           ...(kind === "wbs" ? { tasks: this.tasksPayload() } : { people: this.peoplePayload() }) };
@@ -111,7 +113,10 @@ export default {
           this.notice = kind === "wbs" ? "WBS Task를 저장했습니다." : "인력 구성을 저장했습니다.";
         }
       } catch (error) {
-        if (this._alive && request === this._request) this.error = error.message || "저장하지 못했습니다. 입력은 유지됩니다.";
+        if (this._alive && request === this._request) {
+          if (!this.busy) this.error = error.message || "입력한 내용을 확인해 주세요.";
+          else this.requestError = error;
+        }
       } finally {
         if (this._alive && request === this._request) this.busy = "";
       }
@@ -182,6 +187,8 @@ export default {
           </form>
         </div>
         <div class="wa-feedback">
+          <RequestNotice :error="requestError" service="app" context="인력 · WBS 설정" :operation="errorOperation"
+                         :retry="errorOperation === 'read' && !wbsDirty && !peopleDirty ? load : undefined" :busy="!!busy" :cached="loaded" />
           <p v-if="error" role="alert" class="wa-error">{{ error }}</p>
           <p v-if="notice" role="status" class="wa-success">{{ notice }}</p>
           <span v-if="loaded && dirty" class="wa-hint">현재 탭에 저장하지 않은 변경이 있습니다.</span>

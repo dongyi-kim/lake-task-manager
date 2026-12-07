@@ -68,7 +68,9 @@ def test_settings_browses_empty_error_and_records_with_download_and_focus(admin_
     response["status"] = 503
     response["value"] = {"error": "fixture unavailable"}
     dialog.get_by_role("button", name="새로고침", exact=True).click()
-    expect(dialog.get_by_role("alert")).to_contain_text("새로고침해 주세요")
+    expect(dialog.locator('.request-notice[data-kind="server"]')).to_be_visible()
+    dialog.locator('.request-notice summary').click()
+    expect(dialog.locator('.request-notice pre')).to_contain_text("fixture unavailable")
     response["status"] = 200
     response["value"] = {"files": [{"name": "worker.jsonl", "bytes": 200}], "truncated": True,
         "records": [{"at": "2026-11-28T00:00:00Z", "event": "runtime_stalled", "pid": 12,

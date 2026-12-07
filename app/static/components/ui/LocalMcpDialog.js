@@ -1,11 +1,13 @@
 import { localMcpApi } from "../../lib/localMcpApi.js";
 import { copyText } from "../../lib/ticketlink.js";
+import RequestNotice from "./RequestNotice.js";
 
 export default {
   name: "LocalMcpDialog",
+  components: { RequestNotice },
   emits: ["close"],
   data() {
-    return { status: null, profile: "all", busy: "", error: "", notice: "", secret: "", manualCopy: "" };
+    return { status: null, profile: "all", busy: "", error: null, errorOperation: "read", errorAction: "", notice: "", secret: "", manualCopy: "" };
   },
   computed: {
     profileUrl() { return this.status?.profiles?.find(item => item.id === this.profile)?.url || this.status?.url; },
@@ -38,8 +40,10 @@ export default {
     async perform(name, action) {
       if (this.busy) return;
       this.busy = name; this.error = "";
+      this.errorOperation = ["configure", "rotate"].includes(name) ? "write" : "read";
+      this.errorAction = name;
       try { await action(); }
-      catch (e) { if (this._alive) this.error = e?.message || "연결 설정을 처리하지 못했습니다."; }
+      catch (e) { if (this._alive) this.error = e; }
       finally { if (this._alive) this.busy = ""; }
     },
     load() {
@@ -156,7 +160,8 @@ export default {
               <button class="mcp-danger" :disabled="!!busy" @click="rotate">토큰 재발급</button>
             </div>
           </template>
-          <p v-if="error" class="mcp-error" role="alert">{{ error }}</p>
+          <RequestNotice :error="error" service="app" context="로컬 MCP 연결" :operation="errorOperation"
+                         :retry="errorAction === 'load' ? load : undefined" :busy="!!busy" :cached="!!status" />
           <p v-if="notice" class="mcp-note" role="status">{{ notice }}</p>
           <label v-if="manualCopy" class="mcp-manual">직접 복사할 내용
             <textarea ref="manual" :value="manualCopy" readonly spellcheck="false" @focus="$event.target.select()"></textarea>

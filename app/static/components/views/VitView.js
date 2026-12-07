@@ -9,6 +9,7 @@ import { esc, mdISO, ymd, ymdhm, mdhm, tkt, dday } from "../../lib/fmt.js";
 import TypeBadge from "../ui/TypeBadge.js";
 import StatusPill from "../ui/StatusPill.js";
 import TicketUpdateMark from "../ui/TicketUpdateMark.js";
+import RequestNotice from "../ui/RequestNotice.js";
 import { ticketUpdateView } from "../../lib/ticketUpdateView.js";
 import { observeTicketUpdates } from "../../lib/ticketUpdates.js";
 
@@ -20,10 +21,10 @@ const STALE_DAYS = 5;
 
 export default {
   name: "VitView",
-  components: { TypeBadge, StatusPill, TicketUpdateMark },
+  components: { TypeBadge, StatusPill, TicketUpdateMark, RequestNotice },
   mixins: [retainedViewRefresh(function () { return this.hardRefresh(); }), ticketUpdateView],
   data() { return { d: null, err: "", detail: {}, detailOpen: {}, hideDone: false,
-                    mods: {}, modErr: {}, modPartial: {}, modLoading: {},
+                    mods: {}, modErr: {}, modPartial: {}, modPartialErrors: {}, modLoading: {},
                     detailErr: {}, detailLoading: {}, busy: false,
                     briefDays: BRIEF_DAYS }; },
   watch: { updateTickets(rows) { observeTicketUpdates(rows); } },
@@ -131,7 +132,7 @@ export default {
         this.d = shell;
         if (this._refreshActive === false) { this._refreshDirty = true; return; }
         await Promise.all(shell.modules.map((m) => this.loadModule(m.module, loadSeq)));
-      } catch (e) { if (loadSeq === this._loadSeq) this.err = e.message; }
+      } catch (e) { if (loadSeq === this._loadSeq) this.err = e; }
     },
     loadModule(module, loadSeq = this._loadSeq, evict = false) {
       if (loadSeq !== this._loadSeq) return Promise.resolve(null);
@@ -142,7 +143,7 @@ export default {
       this.modLoading = Object.assign({}, this.modLoading, { [module]: true });
       return api.vitModule(module).then((r) => {
         if (!fresh()) return r;
-        if (r?.error) throw new Error(r.message || r.detail || '현안 목록을 다시 확인하지 못했습니다.');
+        if (r?.error) throw Object.assign(new Error(r.message || r.detail || '현안 목록을 다시 확인하지 못했습니다.'), r);
         if (!r?.partial || !this.mods[module]?.length) {
           this.mods = Object.assign({}, this.mods, { [module]: (r && r.issues) || [] });
         }
@@ -151,10 +152,12 @@ export default {
         if (r && r.partial) partial[module] = r.missing || 1;
         else delete partial[module];
         this.modPartial = partial;
+        if (r?.partial) this.modPartialErrors[module] = r;
+        else delete this.modPartialErrors[module];
         return r;
       }).catch((e) => {
         if (fresh()) this.modErr = Object.assign({}, this.modErr, {
-          [module]: (e && e.message) || "불러오지 못했습니다.",
+          [module]: e,
         });
         return null;
       }).finally(() => {
@@ -174,7 +177,7 @@ export default {
         await Promise.all(Object.keys(this.detailOpen).filter(key => this.detailOpen[key])
           .map(key => this.loadDetail({ key }, false)));
       } catch (e) {
-        this.err = (e && e.message) || "다시 받지 못했습니다.";
+        this.err = e;
       } finally { this.busy = false; }
     },
     kids(it) {   // 직계 하위 티켓 — '완료 작업 안 보기' 시 done 제외 + 상태 정렬(Open→진행중→해결)
@@ -275,7 +278,7 @@ export default {
       return api.vitDetail(key).then((value) => {
         if (!fresh()) return value;
         if (value?.error || (value?.partial && this.detail[key])) {
-          throw Object.assign(new Error(value.message || value.detail || '상세 정보를 모두 확인하지 못했습니다.'), { status: value.status });
+          throw Object.assign(new Error(value.message || value.detail || '상세 정보를 모두 확인하지 못했습니다.'), value);
         }
         this.detail = Object.assign({}, this.detail, { [key]: value || { tree: [], comments: [] } });
         const errors = Object.assign({}, this.detailErr); delete errors[key]; this.detailErr = errors;
@@ -285,7 +288,7 @@ export default {
           const detail = { ...this.detail }; delete detail[key]; this.detail = detail;
         }
         if (fresh()) this.detailErr = Object.assign({}, this.detailErr, {
-          [key]: (e && e.message) || "상세 정보를 불러오지 못했습니다.",
+          [key]: e,
         });
         return null;
       }).finally(() => {
@@ -333,7 +336,7 @@ export default {
   },
   template: `
   <div class="vit-view">
-    <div v-if="err" class="err">현안 데이터를 불러오지 못했습니다: {{ err }}</div>
+    <RequestNotice :error="err" service="jira" context="현안" :retry="load" :busy="busy" :cached="!!d" />
     <template v-if="d">
       <!-- 상단 주요지표 — 전체·모듈별 (완료/전체). 모듈 본문이 도착하는 대로 개수→완료/전체 로 승격 -->
       <div class="chips">
@@ -366,21 +369,13 @@ export default {
           <span v-if="mods[m.module] && modRisk(m.module).late" class="rk late sm">지연 {{ modRisk(m.module).late }}</span>
           <span v-if="mods[m.module] && modRisk(m.module).stale" class="rk stale sm">정체 {{ modRisk(m.module).stale }}</span>
         </div>
-        <div v-if="modErr[m.module]" class="err">
-          · 불러오지 못했습니다: {{ modErr[m.module] }}
-          <button type="button" class="btn" :disabled="modLoading[m.module]" @click="retryModule(m.module)">
-            {{ modLoading[m.module] ? '재시도 중…' : '이 모듈 재시도' }}
-          </button>
-        </div>
+        <RequestNotice :error="modErr[m.module]" service="jira" :context="m.module + ' 현안'"
+                       :retry="() => retryModule(m.module)" :busy="!!modLoading[m.module]" :cached="!!mods[m.module]?.length" />
         <div v-if="modLoading[m.module] && !mods[m.module]" class="loading">· 현안과 하위 티켓을 불러오는 중…</div>
         <div v-if="Array.isArray(mods[m.module]) && !mods[m.module].length && !modErr[m.module] && !modPartial[m.module]" class="empty">· 현안 없음</div>
         <!-- 일부만 왔다 — 목록은 보여 주되 '이게 전부' 라고 말하지 않는다 -->
-        <div v-if="modPartial[m.module]" class="err">
-          · 일부를 불러오지 못했습니다({{ modPartial[m.module] }}건)
-          <button type="button" class="btn" :disabled="modLoading[m.module]" @click="retryModule(m.module)">
-            {{ modLoading[m.module] ? '재시도 중…' : '이 모듈 재시도' }}
-          </button>
-        </div>
+        <RequestNotice v-if="modPartial[m.module] && !modErr[m.module]" :error="modPartialErrors[m.module]" service="jira" :context="m.module + ' 현안'"
+                       :retry="() => retryModule(m.module)" :busy="!!modLoading[m.module]" :cached="!!mods[m.module]?.length" />
         <div v-if="mods[m.module] && mods[m.module].length" class="tbl">
           <div class="vhead"><div>티켓</div><div class="ch-head"><span></span><span>상태</span><span>Sub Task</span><span>시작일</span><span>종료일</span><span>담당자</span></div><div></div></div>
           <template v-for="it in sortedIssues(m.module)" :key="it.key">
@@ -429,12 +424,8 @@ export default {
               <div class="c-x"><button class="xbtn" @click="toggleDetail(it)">{{ detailOpen[it.key] ? "접기 ▴" : "자세히 ▾" }}</button></div>
             </div>
             <div v-if="detailOpen[it.key]" class="vrow"><div class="detail">
-              <div v-if="detailErr[it.key]" class="err">
-                · 상세 정보를 불러오지 못했습니다: {{ detailErr[it.key] }}
-                <button type="button" class="btn" :disabled="detailLoading[it.key]" @click="retryDetail(it)">
-                  {{ detailLoading[it.key] ? '재시도 중…' : '상세 재시도' }}
-                </button>
-              </div>
+              <RequestNotice :error="detailErr[it.key]" service="jira" :context="it.key + ' 상세'"
+                             :retry="() => retryDetail(it)" :busy="!!detailLoading[it.key]" :cached="!!detail[it.key]" />
               <div v-if="detailLoading[it.key] && !detail[it.key]" class="loading">· 불러오는 중…</div>
               <div v-if="detail[it.key]" class="dcols">
                 <div>

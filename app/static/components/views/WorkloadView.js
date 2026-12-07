@@ -7,7 +7,7 @@ import { retainedViewRefresh } from "../../lib/viewRefresh.js";
 import { vocBadgeSegs, vocStripTitle } from "../../lib/voc.js";
 import { moduleColor, categoryColor, sigColor } from "../../lib/colors.js";
 import { ymd, ymdhm, tkt, dday } from "../../lib/fmt.js";
-import { pushToast } from "../../lib/toast.js";
+import RequestNotice from "../ui/RequestNotice.js";
 import {
   WORKLOAD_PERSON_RETRY_DELAYS,
   WorkloadRequestScheduler,
@@ -43,7 +43,7 @@ const NONE_COLOR = "var(--border-hi)";    // Epic 없음
 
 export default {
   name: "WorkloadView",
-  components: { ProgressBar, TypeBadge, Avatar, TicketUpdateMark },
+  components: { ProgressBar, TypeBadge, Avatar, TicketUpdateMark, RequestNotice },
   mixins: [retainedViewRefresh(function () { return this.hardRefresh(); }), ticketUpdateView],
   data() {
     // 옵션(완료 성과 계산식·정렬)은 브라우저에 남긴다 — 매번 다시 고르는 건 화면이 할 일이다.
@@ -256,6 +256,22 @@ export default {
     },
   },
   methods: {
+    personFailure(id) {
+      const state = this.pstat[id];
+      if (!state || !(state.error || state.refreshError || (state.partial && state.retryable))) return null;
+      return state.requestError || { errorKind: state.refreshErrorKind || state.errorKind, message: state.refreshError || state.message, partial: !!state.partial };
+    },
+    bucketFailure(id, bucket) {
+      const state = this.bucketStateOf(id, bucket);
+      if (!["error", "partial", "permission"].includes(state.status)) return null;
+      return state.requestError || { errorKind: state.kind, message: state.message, partial: state.status === "partial" };
+    },
+    dueRiskFailure() {
+      if (!this.dueRisk?.failures) return null;
+      const failures = Object.values(this.dueRisk.parts || {}).filter(part => part.status === 'error' || part.refreshError);
+      const part = failures.find(part => part.kind === 'auth') || failures[0];
+      return { partial: true, errorKind: part?.kind, status: part?.error?.status, message: part?.error?.message, detail: part?.error };
+    },
     applyCacheUpdate({ path, value, removed = false }) {
       if (!path?.startsWith('/api/workload/')) return;
       if (removed && path === '/api/workload/shell') {
@@ -313,17 +329,7 @@ export default {
       const noticeKey = this.workNoticeEpoch + ":" + kind + ":" + (final ? "final" : "retry");
       if (this.workNotices.has(noticeKey)) return;
       this.workNotices.add(noticeKey);
-      pushToast({
-        kind: "error", key: "workload-partial-" + noticeKey,
-        title: kind === "auth"
-          ? "일부 워크로드를 인증 문제로 불러오지 못했습니다"
-          : (final ? "일부 워크로드를 계속 불러오지 못했습니다"
-                   : "일부 워크로드를 불러오지 못해 재시도합니다"),
-        message: kind === "auth"
-          ? "불러온 항목은 유지하고 인증 복구 후 실패분만 다시 받습니다."
-          : "성공한 사람과 목록은 유지하고 실패한 항목만 다시 받습니다.",
-        timeout: 7000,
-      });
+      // Failed rows and buckets render their own notice while recovery keeps its existing schedule.
     },
     _beginNoticeEpoch() {
       this.workNoticeEpoch++;
@@ -363,7 +369,7 @@ export default {
         if (opts.refreshPeople) {
           await this._loadPeople((this.curMod?.people || []).map(p => p.id), true);
         } else this.loadModulePeople(this.mod);
-      } catch (e) { this.err = e.message; }
+      } catch (e) { this.err = e; }
     },
     /** 선택 모듈의 인력 통계를 사람 by 사람으로 로딩(이미 받은 사람은 건너뜀). */
     loadModulePeople(mod) {
@@ -429,11 +435,11 @@ export default {
       if (!this._peopleLoadResolvers) this._peopleLoadResolvers = new Set();
       const complete = new Promise(resolve => { finish = () => { this._peopleLoadResolvers.delete(finish); resolve(); }; });
       this._peopleLoadResolvers.add(finish);
-      const failed = (pid, kind, message, retrying = false, attempt = 0) => {
+      const failed = (pid, kind, message, retrying = false, attempt = 0, requestError = null) => {
         const prior = retained.get(pid);
         this.pstat[pid] = prior && kind !== 'permission'
-          ? { ...prior, refreshing: retrying, refreshError: message, refreshErrorKind: kind, retryAttempt: attempt }
-          : { id: pid, error: !retrying, loading: retrying, retrying, errorKind: kind, message, retryAttempt: attempt };
+          ? { ...prior, refreshing: retrying, refreshError: message, refreshErrorKind: kind, retryAttempt: attempt, requestError }
+          : { id: pid, error: !retrying, loading: retrying, retrying, errorKind: kind, message, retryAttempt: attempt, requestError };
         if (kind === 'permission') delete this.tkd[pid];
       };
       let active = 0, wakeTimer = null, authPaused = false;
@@ -499,6 +505,7 @@ export default {
                 retryAttempt: nextAttempt,
                 refreshError: retained.has(pid) ? '일부 집계를 다시 확인하지 못했습니다.' : '',
                 refreshErrorKind: r.errorKind || 'other',
+                requestError: r,
               });
               this._invalidateDueRisk(preserve);
               if (r.errorKind === "auth") {
@@ -519,7 +526,7 @@ export default {
             if (epoch !== this.peopleLoadEpoch) return;
             const kind = workloadErrorKind(e);
             if (kind === "permission") {
-              failed(pid, kind, (e && e.message) || String(e));
+              failed(pid, kind, (e && e.message) || String(e), false, 0, e);
             } else if (kind === "auth") {
               // One confirmed session loss applies to this whole request generation. Do not send
               // every still-queued person through the same dead SSO session; retain successful
@@ -530,18 +537,18 @@ export default {
                 failed(pending.pid, 'auth', '인증 복구 대기 중');
               }
               this._notifyWorkloadError(kind, true);
-              failed(pid, kind, (e && e.message) || String(e));
+              failed(pid, kind, (e && e.message) || String(e), false, 0, e);
             } else if (task.attempt < WORKLOAD_PERSON_RETRY_DELAYS.length) {
               const nextAttempt = task.attempt + 1;
               // 자동 재시도를 모두 소진하기 전에는 실패로 확정하지 않는다. 최초 로딩과 같은
               // 자리표시를 유지하고 시도 횟수만 알려, 성공할 수 있는 행을 빨갛게 경고하지 않는다.
-              failed(pid, kind, (e && e.message) || String(e), true, nextAttempt);
+              failed(pid, kind, (e && e.message) || String(e), true, nextAttempt, e);
               this._notifyWorkloadError(kind, false);
               queue.push({ pid, attempt: nextAttempt,
                            readyAt: Date.now() + WORKLOAD_PERSON_RETRY_DELAYS[task.attempt] });
             } else {
               this._notifyWorkloadError(kind, true);
-              failed(pid, kind, (e && e.message) || String(e));
+              failed(pid, kind, (e && e.message) || String(e), false, 0, e);
             }
           })
           .finally(() => {
@@ -575,7 +582,7 @@ export default {
           ["open", "inProgress", "done7d"].map(bucket => this._loadDetailBucket(id, bucket, { resetRows: false }))));
         await this.loadDueRisk({ force: true });
       } catch (e) {
-        this.err = (e && e.message) || "다시 받지 못했습니다.";
+        this.err = e;
       } finally { this.busy = false; }
     },
     /** 이 모듈 인력이 **전원** 로딩됐는가(성공/실패 불문 — 도착했으면 됨). 평균선/헤더 합계 게이트. */
@@ -740,6 +747,7 @@ export default {
           box.states[bucket] = bucketState("retrying", {
             requestKey, attempt, kind: "other",
             message: (error && error.message) || String(error),
+            requestError: error,
           });
         },
         onPartial: (rows, attempt, error) => {
@@ -750,6 +758,7 @@ export default {
           box.states[bucket] = bucketState("partial", {
             requestKey, attempt, kind: workloadErrorKind(error),
             message: (error && error.message) || String(error),
+            requestError: error,
           });
         },
       });
@@ -763,6 +772,7 @@ export default {
       box.states[bucket] = bucketState(result.status, {
         requestKey, kind: result.kind || "other",
         message: (result.error && result.error.message) || "불러오지 못했습니다.",
+        requestError: result.error,
       });
     },
     retryBucket(id, bucket) {
@@ -888,7 +898,7 @@ export default {
               || epoch !== this.dueRiskEpoch || this.dueRiskFor !== requestKey) return;
           const prior = parts[partKey];
           parts[partKey] = result.status === 'error' && prior?.status === 'success'
-            ? { ...prior, refreshError: true, kind: result.kind }
+            ? { ...prior, refreshError: true, kind: result.kind, error: result.error }
             : Object.assign({ id: p.id, bucket }, result);
           publish();
         }));
@@ -1047,8 +1057,8 @@ export default {
   },
   template: `
   <div class="wl-view">
-    <div v-if="err" class="err">워크로드 데이터를 불러오지 못했습니다: {{ err }}</div>
-    <template v-else-if="d">
+    <RequestNotice :error="err" service="jira" context="워크로드" :retry="load" :busy="busy" :cached="!!d" />
+    <template v-if="d">
       <!-- ══ 컨트롤: 모듈 선택 (옵션은 개인별 워크로드 패널 안) ══ -->
       <div class="wl-ctl">
         <span class="wl-opt-l">모듈</span>
@@ -1139,20 +1149,19 @@ export default {
                 <div v-else-if="pstat[p.id].errorKind === 'permission'" class="wbars">
                   <span class="muted mini">조회 제외</span>
                 </div>
-                <div v-else-if="pstat[p.id].errorKind === 'auth' && !pstat[p.id].partial" class="wbars wl-pending" title="인증이 복구되면 이 행만 자동으로 다시 받습니다.">
-                  <span class="wl-pending-t">인증 후 자동 재시도</span>
-                </div>
-                <div v-else-if="pstat[p.id].error" class="wbars wl-fail" title="이 인력의 집계 조회에 실패했습니다(0 이 아님). 이 행만 다시 시도할 수 있습니다.">
-                  <span class="wl-fail-t">집계 조회 실패</span>
-                  <button class="wl-retry" @click.stop="retryPerson(p.id)">다시 시도</button>
+                <div v-else-if="pstat[p.id].error" class="wbars wl-fail">
+                  <span class="muted mini">집계 미확인</span>
                 </div>
                 <div v-else class="wbars">
                   <ProgressBar class="wside" :segments="assignedSegs(pstat[p.id])" :scale="scale.ip" show-total dark-text />
                   <ProgressBar class="wside" :segments="doneSegs(pstat[p.id])" :scale="scale.dn" show-total dark-text />
-                  <span v-if="pstat[p.id].refreshError" class="muted mini" :title="pstat[p.id].refreshError">이전 집계 <button v-if="!pstat[p.id].refreshing" class="wl-retry" @click.stop="retryPerson(p.id)">재시도</button></span>
+                  <span v-if="pstat[p.id].refreshError" class="muted mini">이전 집계</span>
                 </div>
                 <button class="plus" @click="toggleAct(p.id)">{{ actOpen[p.id] ? "−" : "+" }}</button>
               </div>
+              <RequestNotice v-if="pstat[p.id]?.errorKind !== 'permission'" :error="personFailure(p.id)" service="jira" :context="((pstat[p.id] && pstat[p.id].name) || p.name) + ' 집계'"
+                             :retry="() => retryPerson(p.id)" :busy="!!(pstat[p.id]?.retrying || pstat[p.id]?.partialRetrying || pstat[p.id]?.refreshing)"
+                             :cached="!!(pstat[p.id]?.refreshError || pstat[p.id]?.partial)" />
               <div v-if="actOpen[p.id]" class="act">
                 <div v-if="!tkd[p.id]" class="loading">불러오는 중…</div>
                 <template v-else>
@@ -1186,10 +1195,8 @@ export default {
                         {{ bucketStateOf(p.id, c.k).attempt ? '불러오는 중… (재시도: ' + bucketStateOf(p.id, c.k).attempt + ')' : '불러오는 중…' }}
                       </div>
                       <div v-else-if="bucketStateOf(p.id, c.k).status === 'permission'" class="muted mini">조회 제외</div>
-                      <div v-else-if="bucketStateOf(p.id, c.k).status === 'error'" class="muted mini">
-                        <span>{{ bucketStateOf(p.id, c.k).kind === 'auth' ? '인증 후 자동 재시도' : '불러오지 못했습니다' }}</span>
-                        <button v-if="bucketStateOf(p.id, c.k).kind !== 'auth'" class="wl-retry" @click.stop="retryBucket(p.id, c.k)">다시 시도</button>
-                      </div>
+                      <RequestNotice v-if="bucketStateOf(p.id, c.k).status !== 'permission'" :error="bucketFailure(p.id, c.k)" service="jira" :context="c.label + ' 목록'"
+                                     :retry="() => retryBucket(p.id, c.k)" :cached="!!(tkd[p.id][c.k] || []).length" />
                       <template v-if="bucketStateOf(p.id, c.k).status !== 'permission' && ((tkd[p.id][c.k] || []).length || bucketStateOf(p.id, c.k).status === 'success' || bucketStateOf(p.id, c.k).status === 'partial')">
                         <div v-for="t in tkd[p.id][c.k]" :key="c.k + '-' + t.key" class="wtk tkt ticket-update-row"
                              :class="[c.cls, { 'update-unread': isUnread(t) }]" :data-key="t.key" role="button" tabindex="0"
@@ -1278,8 +1285,8 @@ export default {
                   </span>
                   <span v-if="!dueRisk.over.length && !dueRisk.soon.length && dueRisk.complete" class="mini ok">마감 위험 없음 ✓</span>
                   <span v-else-if="!dueRisk.complete" class="muted mini">{{ dueRisk.over.length || dueRisk.soon.length ? '일부 항목 미확인' : '확인된 위험 없음 · 일부 항목 미확인' }}</span>
-                  <button v-if="dueRisk.failures && !dueRiskBusy" class="wl-retry" @click.stop="retryDueRisk()">실패 항목 다시 시도</button>
                 </div>
+                <RequestNotice :error="dueRiskFailure()" service="jira" context="마감 위험" :retry="retryDueRisk" :busy="dueRiskBusy" :cached="!!(dueRisk.over.length || dueRisk.soon.length)" />
               </template>
               <div v-else class="muted mini">—</div>
             </div>
@@ -1329,6 +1336,6 @@ export default {
         </div>
       </div><!-- /wl-grid -->
     </template>
-    <div v-else class="loading page">불러오는 중…</div>
+    <div v-else-if="!err" class="loading page">불러오는 중…</div>
   </div>`,
 };

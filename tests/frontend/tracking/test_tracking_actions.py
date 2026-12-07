@@ -66,7 +66,20 @@ def test_collection_reopening_and_ai_use_saved_evidence_without_display_fetches(
     assert.equal(vm.metrics.llmTokens,18);
     assert.ok(calls.at(-1)[0].endsWith('/second/summary'));
     api.raw=async()=>{throw new Error('connection lost')};
-    await vm.runAction('resume');assert.equal(vm.run.id,'second');assert.equal(vm.error,'connection lost');assert.equal(vm.pending,false);
+    await vm.runAction('resume');assert.equal(vm.run.id,'second');assert.equal(vm.error.message,'connection lost');assert.equal(vm.errorOperation,'write');assert.equal(vm.errorRetry,null);assert.equal(vm.pending,false);
+    // An ambiguous start preserves the prior result. Checking recent runs is read-only.
+    const previous=vm.run, startFailure=Object.assign(new Error('start result lost'),{status:503,uncertain:true});
+    const recoveryCalls=[];api.cached=()=>undefined;
+    api.raw=async(path,opts={})=>{
+      recoveryCalls.push([path,opts.method||'GET']);
+      if(opts.method==='POST')throw startFailure;
+      return path.endsWith('/options') ? vm.options : {runs:[]};
+    };
+    await vm.collect();assert.equal(vm.error,startFailure);assert.equal(vm.errorOperation,'write');
+    assert.equal(vm.errorRetry,null);assert.equal(vm.run,previous);
+    await vm.initialize();
+    assert.equal(recoveryCalls.filter(([,method])=>method==='POST').length,1);
+    assert.equal(recoveryCalls.filter(([,method])=>method==='GET').length,2);
     // The production Vue compiler catches expression/HTML errors before browser QA.
     const {compile}=await import(STATIC+'/vendor/vue.esm-browser.prod.js');
     const render=compile(view.template,{decodeEntities:raw=>raw,onError(error){throw error}});

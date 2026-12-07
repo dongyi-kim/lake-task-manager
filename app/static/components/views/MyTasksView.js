@@ -19,6 +19,7 @@ import { reactive } from "../../vendor/vue.esm-browser.prod.js";
 import { api } from "../../lib/api.js";
 import { retainedViewRefresh } from "../../lib/viewRefresh.js";
 import TypeBadge from "../ui/TypeBadge.js";
+import RequestNotice from "../ui/RequestNotice.js";
 import Avatar from "../ui/Avatar.js";
 import PriIcon, { priRankOf } from "../ui/PriIcon.js";
 import TaskCard, { isUrgent } from "../ui/TaskCard.js";
@@ -56,11 +57,11 @@ export { reconcileTaskModel, resolveDefaultModule, uniformStatusCategory } from 
 export default {
   name: "MyTasksView",
   mixins: [retainedViewRefresh(function () { return this.hardRefresh(); }, { localChanges: false }), ticketUpdateView, taskFindMixin],
-  components: { TypeBadge, Avatar, TaskCard, PriIcon, DueText, FieldEdit, AdvancedSearchDialog, TransitionDialog,
+  components: { RequestNotice, TypeBadge, Avatar, TaskCard, PriIcon, DueText, FieldEdit, AdvancedSearchDialog, TransitionDialog,
                 SubtaskFoldBar, TicketUpdateMark, TaskFindBar },
   data() {
     return {
-      model: null, loading: false, err: "", childSync: {},
+      model: null, loading: false, err: "", streamError: null, actionError: null, actionOperation: "read", actionContext: "", actionMessage: "", childSync: {},
       streamAxes: {
         todo: { state: "loading", chunks: 0 },
         inprogress: { state: "loading", chunks: 0 },
@@ -569,6 +570,7 @@ export default {
      *  append/dedup/sort/statistics; this client only accepts a newer authoritative snapshot. */
     async load(opts) {
       opts = opts || {};
+      this.streamError = null;
       const key = this.apiScope + "|" + this.openFilter + "|" + this.progFilter + "|" + this.doneFilter;
       const retryAttempt = Math.max(0, Number(opts.retryAttempt) || 0);
       if (this._taskRetryTimer) {
@@ -698,12 +700,7 @@ export default {
             if (kind === "auth") window.dispatchEvent(new CustomEvent("need-login"));
             // transient 재시도 중간에는 같은 토스트를 반복하지 않는다. 최초 안내와 최종 실패만 보인다.
             if (kind === "other" && retryAttempt > 0) continue;
-            pushToast({
-              kind: "error", key: "task-stream-" + noticeKey,
-              title: kind === "auth" ? "일부 Task를 인증 문제로 불러오지 못했습니다"
-                                     : "일부 Task를 불러오지 못해 재시도합니다",
-              message: "성공한 티켓은 그대로 두고 실패분만 다시 받습니다.", timeout: 7000,
-            });
+            this.streamError = { ...error, errorKind: kind, partial: true };
           }
 
           // Quiet mutation refresh keeps the complete visible model until a fully usable final
@@ -733,12 +730,7 @@ export default {
             let scheduled = false;
             if (streamHadOtherFailure && !streamHadAuthFailure) {
               scheduled = this._scheduleTaskRetry(key, retryAttempt + 1);
-              if (!scheduled) pushToast({
-                kind: "error", key: "task-stream-retry-exhausted-" + requestToken,
-                title: "일부 Task를 계속 불러오지 못했습니다",
-                message: "성공한 티켓은 계속 표시합니다. 다음 새로고침에서 다시 시도합니다.",
-                timeout: 7000,
-              });
+              if (!scheduled) this.streamError = { partial: true, errorKind: "other", message: "일부 Task를 계속 불러오지 못했습니다." };
             }
             const axes = {};
             for (const state of STATES) {
@@ -760,7 +752,7 @@ export default {
         const kind = taskLoadErrorKind(e);
         if (kind === "auth") {
           window.dispatchEvent(new CustomEvent("need-login"));
-          this.err = preserveVisible ? "" : ((e && e.message) || "인증이 필요합니다.");
+          this.err = e;
           this._markPendingAxes("degraded", kind);
         } else if (kind === "permission") {
           // Jira 권한 제외는 카드별 best-effort와 동일하게 침묵 처리하고 spinner를 끝낸다.
@@ -768,13 +760,9 @@ export default {
         } else if (this._scheduleTaskRetry(key, retryAttempt + 1)) {
           this.err = "";
           this._markPendingAxes("retrying", kind);
-          if (retryAttempt === 0) pushToast({
-            kind: "error", key: "task-stream-retry-" + requestToken,
-            title: "Task 연결이 끊겨 재시도합니다",
-            message: "현재 목록은 유지하고 실패한 조회만 다시 받습니다.", timeout: 7000,
-          });
+          this.streamError = e;
         } else {
-          this.err = (e && e.message) || "불러오기 실패";
+          this.err = e;
           this._markPendingAxes("degraded", kind);
         }
       }
@@ -835,14 +823,11 @@ export default {
           if (active()) this.model = working;
         },
         onStates: (states) => { if (active()) this.childSync = { ...this.childSync, ...states }; },
-        onFailure: (_key, kind) => {
+        onFailure: (_key, kind, error) => {
           if (notified.has(kind)) return;
           notified.add(kind);
           if (kind === "auth") window.dispatchEvent(new CustomEvent("need-login"));
-          pushToast({ kind: "error", key: "task-child-" + syncId + ":" + kind,
-            title: kind === "auth" ? "일부 SubTask를 인증 문제로 불러오지 못했습니다"
-                                  : "일부 SubTask를 계속 불러오지 못했습니다",
-            message: "불러온 Parent와 SubTask는 그대로 사용할 수 있습니다.", timeout: 7000 });
+          if (active()) this.streamError = error || { partial: true, errorKind: kind, message: "일부 SubTask를 불러오지 못했습니다." };
         },
       });
       return run.promise;
@@ -907,7 +892,7 @@ export default {
         for (const epic of this.model?.epics || []) if (epic.key) pending.add(epic.key);
         this._scheduleEpicMetadataFlush(this._mcache);
       }
-      catch (e) { this.err = (e && e.message) || "다시 받지 못했습니다."; }
+      catch (e) { this.err = e; }
       finally { this.busy = false; }
     },
     /** 옵션 하나 바꾸기. reload 옵션은 JQL 조건이라 바꾸면 다시 받는다
@@ -1492,14 +1477,14 @@ export default {
     },
     /** 드랍 → 그 상태로 가는 전이를 찾아 실행. 필수 입력이 있으면 전이 다이얼로그로 넘긴다. */
     async _dropTo(key, zone) {
+      this.actionError = null; this.actionMessage = ""; this.actionContext = key + " 상태 변경"; this.actionOperation = "read";
       // 완료로 보내는데 미완료 하위가 남아 있으면 먼저 확인(도네가드)
       if (zone === "done" && !(await confirmDoneDespiteOpenSubs(key))) return;
       let trs = [];
-      try { trs = await api.transitions(key) || []; } catch (e) { trs = []; }
+      try { trs = await api.transitions(key) || []; } catch (e) { this.actionError = e; return; }
       const t = trs.find((x) => x.toCategory === zone);   // done 은 Resolved 우선(서버 정렬)
       if (!t) {
-        pushToast({ kind: "error", title: key + " — 이동할 수 없습니다",
-                    message: "현재 상태에서 그 상태로 가는 전이가 없습니다.", timeout: 5000 });
+        this.actionMessage = key + " — 현재 상태에서 그 상태로 가는 전이가 없습니다.";
         return;
       }
       const fld = t.fields || {};
@@ -1508,18 +1493,19 @@ export default {
         return;
       }
       try {
+        this.actionOperation = "write";
         const r = await api.doTransition(key, {
           id: t.id, targetStatusId: t.toId || "", targetStatusName: t.to || "",
           targetStatusCategory: t.toCategory || "",
         });
-        if (r && r.ok === false) throw new Error(r.error || "전이에 실패했습니다.");
+        if (r && r.ok === false) throw Object.assign(new Error(r.error || "전이에 실패했습니다."), r);
         pushToast({ kind: "success", title: key + " → " + (t.to || "전이"), timeout: 3500 });
         window.dispatchEvent(new CustomEvent("ticket-changed", { detail: {
           key, view: { key, statusCategory: zone },
         } }));
         if (r && r.cascade) window.dispatchEvent(new CustomEvent("cascade-prompt", { detail: r.cascade }));
       } catch (e) {
-        pushToast({ kind: "error", title: key + " 전이 실패", message: (e && e.message) || "", timeout: 6000 });
+        this.actionError = e;
       }
     },
     onDragTrxDone() {
@@ -1552,7 +1538,10 @@ export default {
       </div>
     </div>
 
-    <div v-if="err" class="mt-err">{{ err }}</div>
+    <RequestNotice :error="err || streamError" service="jira" context="내 Task" :retry="() => load({ quiet: true })"
+                   :busy="busy || !!_streamAbort || !!_taskRetryTimer" :cached="!!model" />
+    <RequestNotice :error="actionError" service="jira" :context="actionContext" :operation="actionOperation" />
+    <p v-if="actionMessage" class="mt-err" role="alert">{{ actionMessage }}</p>
 
     <div class="mt-workspace" :class="{ 'options-closed': optionsClosed }">
     ${OPTIONS_PANEL_TEMPLATE}

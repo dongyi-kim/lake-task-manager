@@ -4,30 +4,36 @@
 // 표시이름(본명 + 소속)을 보여 준다 — 동명이인이 있으면 본명만으론 누구인지 못 고른다.
 // 빈 검색어에서는 이 티켓 관련자가 먼저 뜬다(서버가 티켓 key 로 판단).
 import Avatar from "./Avatar.js";
+import RequestNotice from "./RequestNotice.js";
 import { fromBackdrop } from "../../lib/backdrop.js";
 import { createUserTypeahead, defaultUserSuggestions, rememberUser } from "../../lib/userSuggestions.js";
 
 export default {
   name: "UserPickDialog",
-  components: { Avatar },
+  components: { Avatar, RequestNotice },
   props: { ticket: { type: String, required: true }, current: { type: String, default: "" } },
   emits: ["close", "pick"],
-  data() { return { q: "", who: defaultUserSuggestions([], []), hi: 0, loading: true }; },
+  data() { return { q: "", who: defaultUserSuggestions([], []), hi: 0, loading: true, error: null, failedQuery: null }; },
   mounted() {
+    this._alive = true;
     // ★ allowEmpty 없이는 빈 검색어에서 무조건 빈 목록이라 창을 열자마자 아무것도 안 보인다.
-    this._ta = createUserTypeahead(this.ticket, []);
+    this._ta = createUserTypeahead(this.ticket, [], { onError: (error, q) => {
+      if (this._alive && this.q.trim() === q) { this.error = error; this.failedQuery = q; this.loading = false; }
+    } });
     this.search("");
     this.$nextTick(() => { const el = this.$refs.q; if (el) el.focus(); });
   },
+  unmounted() { this._alive = false; this._ta.cancel(); },
   methods: {
     // 드래그가 창 밖에서 끝났을 뿐인데 닫히지 않게 — lib/backdrop.js 참고
     fromBackdrop,
     search(q) {
       this.loading = true; this.hi = 0;
+      if (String(q || "").trim() !== this.failedQuery) this.error = null;
       if (!String(q || "").trim()) this.who = defaultUserSuggestions([], []);
-      this._ta.run(q).then((r) => {
-        if (r) { this.who = r.slice(0, 12); this.loading = false; }
-      }).catch(() => { this.loading = false; });
+      return this._ta.run(q).then((r) => {
+        if (r) { this.who = r.slice(0, 12); this.error = null; this.failedQuery = null; this.loading = false; }
+      }).catch((e) => { this.loading = false; this.error = e; });
     },
     pick(u) { rememberUser(u); this.$emit("pick", u); },
     onKey(e) {
@@ -45,6 +51,7 @@ export default {
         <input ref="q" :value="q" @input="q = $event.target.value; search($event.target.value)"
                @keydown="onKey" placeholder="이름 또는 사번으로 검색">
         <div class="up-list">
+          <RequestNotice :error="error" service="jira" context="담당자 검색" :retry="() => search(q)" :busy="loading" :cached="!!who.length" />
           <button v-for="(u, i) in who" :key="u.id" class="up-i"
                   :class="{ hi: i === hi, cur: u.id === current }"
                   @click="pick(u)" @mouseenter="hi = i">
@@ -53,7 +60,7 @@ export default {
             <em>{{ u.id }}</em>
             <i v-if="u.id === current" title="현재 담당자">현재</i>
           </button>
-          <div v-if="!who.length" class="tkm-note">{{ loading ? '찾는 중…' : '결과가 없습니다.' }}</div>
+          <div v-if="!who.length && !error" class="tkm-note">{{ loading ? '찾는 중…' : '결과가 없습니다.' }}</div>
         </div>
       </div>
     </div>

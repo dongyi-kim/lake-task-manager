@@ -130,7 +130,7 @@ export default {
       } catch (error) {
         const prefix = this.run?.page ? "문서는 발행되었습니다. 완료한 첨부는 유지되며 남은 첨부만 재시도합니다. " : "";
         // A later preflight 4xx cannot disprove an earlier uncertain creation. Keep its ID.
-        throw new Error(prefix + error.message);
+        throw Object.assign(new Error(prefix + error.message), error, { service: 'confluence' });
       } finally { this.busy = false; }
     },
     async submitted() {

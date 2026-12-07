@@ -5,6 +5,8 @@ import { api } from "../../lib/api.js";
 import { ymdhm } from "../../lib/fmt.js";
 import { forgetRecent, hydrateRecent, recentItems, recordOpen, stripTags } from "../../lib/recent.js";
 import Avatar from "./Avatar.js";
+import RequestNotice from "./RequestNotice.js";
+import { responseFailure } from "../../lib/requestFailure.js";
 import { createTypeahead } from "../../lib/typeahead.js";
 import { fromBackdrop } from "../../lib/backdrop.js";
 import { categoryColor } from "../../lib/colors.js";
@@ -16,7 +18,7 @@ const RECENT_FETCH = 100;
 
 export default {
   name: "SearchOverlay",
-  components: { Avatar },
+  components: { Avatar, RequestNotice },
   emits: ["close", "open-ticket"],
   data() {
     // 소스별로 **따로** 채운다 — 셋을 다 기다리지 않고 오는 대로 보인다.
@@ -30,7 +32,8 @@ export default {
     // 빈/에러 결과는 캐시하지 않는다(순간 실패가 같은 검색어에 굳지 않게).
     const mk = (only) => createTypeahead(
       (q) => api.search(q, this.scope, only).then((r) => (r && r[only]) || { items: [] })
-                .catch((e) => ({ error: e.message || "검색 실패" })),
+                .then(r => r.error ? { ...r, error: typeof r.error === 'object' ? r.error : responseFailure(r, r.status, r.error) } : r)
+                .catch((e) => ({ error: e })),
       { minLen: 2, cacheMs: 12000, emptyValue: { items: [] },
         shouldCache: (r) => !!(r && !r.error && ((r.items || []).length > 0)) });
     this._src = { jira: mk("jira"), confluence: mk("confluence"), bitbucket: mk("bitbucket") };
@@ -99,6 +102,17 @@ export default {
     scopeLabel() { return this.scope === "scoped" ? "소속 프로젝트/스페이스" : "전체"; },
   },
   methods: {
+    retrySource(src) {
+      const q = this.q.trim();
+      if (!q) return;
+      this.loadingSrc[src] = true; this.loading = true;
+      return this._src[src].run(q).then((r) => {
+        if (r === null) return;
+        this.loadingSrc[src] = false;
+        this.loading = Object.values(this.loadingSrc).some(Boolean);
+        this.res[src] = { items: r?.items?.length ? r.items : (r?.error && this.res[src]?.q === q ? this.res[src].items : (r?.items || [])), error: r?.error || null, q };
+      });
+    },
     // 드래그가 창 밖에서 끝났을 뿐인데 닫히지 않게 — lib/backdrop.js 참고
     fromBackdrop,
     // 디바운스·응답 역전 방어·같은 질의 캐시는 typeahead 가 맡는다(대기 시간은 설정값).
@@ -124,7 +138,7 @@ export default {
           // 한 소스가 실패해도 그 칸만 에러로 두고 나머지는 그대로 보인다.
           // ★ 결과에 **그 결과가 어느 검색어의 것인지**(q)를 새긴다 — 검색어가 이미 바뀌었으면
           //   view 가 이걸 stale 로 판정해 새 검색어 결과인 양 보여 주지 않는다(오래된 결과 방지).
-          this.res[src] = r && r.error ? { items: [], error: r.error, q }
+          this.res[src] = r && r.error ? { items: r.items?.length ? r.items : (this.res[src]?.q === q ? this.res[src].items : []), error: r.error, q }
                                        : { items: (r && r.items) || [], error: null, q };
         });
       });
@@ -245,7 +259,7 @@ export default {
       </div>
 
       <div class="sr-results">
-        <div v-if="err" class="sr-err">{{ err }}</div>
+        <RequestNotice v-if="err" :error="err" service="app" context="검색" />
         <!-- 검색어가 없을 때 — 최근 열어본 항목(서버 저장이라 브라우저가 달라도 같다) -->
         <template v-else-if="showRecent && !loading">
           <div v-if="!recent.length" class="sr-empty">검색어를 입력하세요.</div>
@@ -278,7 +292,8 @@ export default {
         <template v-else-if="res">
           <!-- Jira -->
           <div class="sr-sec" :class="{ stale: view.jira.stale }">
-            <div class="sr-sec-h"><span class="sr-src jira">Jira</span> <b>{{ cnt('jira') }}</b><span v-if="view.jira.error" class="sr-serr">· {{ view.jira.error }}</span></div>
+            <div class="sr-sec-h"><span class="sr-src jira">Jira</span> <b>{{ cnt('jira') }}</b></div>
+            <RequestNotice :error="view.jira.error" service="jira" context="티켓 검색" :retry="() => retrySource('jira')" :busy="loadingSrc.jira" />
             <div v-for="(it, i) in view.jira.items" :key="it.key" class="sr-item" :class="{ active: flat[active] && flat[active].it === it }"
                  @click="!view.jira.stale && pick({ src: 'jira', it })" @mousemove="active = idx('jira', i)">
               <span class="sr-dot" :class="stCls(it.statusCategory)"></span>
@@ -295,7 +310,8 @@ export default {
           </div>
           <!-- Confluence -->
           <div class="sr-sec" :class="{ stale: view.confluence.stale }">
-            <div class="sr-sec-h"><span class="sr-src conf">Confluence</span> <b>{{ cnt('confluence') }}</b><span v-if="view.confluence.error" class="sr-serr">· {{ view.confluence.error }}</span></div>
+            <div class="sr-sec-h"><span class="sr-src conf">Confluence</span> <b>{{ cnt('confluence') }}</b></div>
+            <RequestNotice :error="view.confluence.error" service="confluence" context="문서 검색" :retry="() => retrySource('confluence')" :busy="loadingSrc.confluence" />
             <div v-for="(it, i) in view.confluence.items" :key="'c'+i" class="sr-item sr-item2 conf" :class="{ active: flat[active] && flat[active].it === it }"
                  @click="!view.confluence.stale && pick({ src: 'confluence', it })" @mousemove="active = idx('confluence', i)">
               <div class="sr-body">

@@ -160,7 +160,7 @@ def test_failed_durable_save_blocks_every_write_and_expired_run_can_be_closed(ed
     # Keep an uncertain attempt for the expiry path without sending to the mock upstream.
     page.route("**/api/confluence/pages", lambda route: route.abort() if route.request.method == "POST" else route.continue_())
     page.get_by_role("button", name="발행 이어서 하기", exact=True).click()
-    page.wait_for_function("document.querySelector('.cmt-ed-msg')?.textContent.includes('fetch')")
+    page.locator('.conf-composer .request-notice[data-kind=uncertain]').wait_for()
     assert len(writes) == 1
     page.evaluate("""async () => {
       const {resolveDraftKey} = await import('/lib/draftIdentity.js');
@@ -204,7 +204,9 @@ def test_partial_attachment_failure_resumes_after_reload_without_recreating_page
     page.route("**/api/confluence/pages/*/attachments", uploads)
     page.on("request", lambda request: calls.update(create=calls["create"] + 1) if request.method == "POST" and request.url == base + "/api/confluence/pages" else None)
     page.get_by_role("button", name="발행", exact=True).click()
-    page.get_by_text(re.compile("문서는 발행되었습니다.*fixture upload unavailable")).wait_for()
+    notice = page.locator('.conf-composer .request-notice')
+    notice.get_by_text('상세 정보', exact=True).click()
+    assert re.search('문서는 발행되었습니다.*fixture upload unavailable', notice.locator('pre').inner_text())
     assert calls["create"] == 1
     page.reload()
     page.get_by_role("button", name="＋ 새 문서", exact=True).click()
@@ -245,7 +247,9 @@ def test_lost_creation_response_replays_same_request_without_duplicate_document(
     page.get_by_role("button", name="＋ 새 문서", exact=True).click()
     page.locator(".conf-composer .ProseMirror").wait_for()
     page.get_by_role("button", name="발행 이어서 하기", exact=True).click()
-    page.get_by_text("fixture permission preflight", exact=True).wait_for()
+    notice = page.locator('.conf-composer .request-notice[data-kind=permission]')
+    notice.get_by_text('상세 정보', exact=True).click()
+    assert 'fixture permission preflight' in notice.locator('pre').inner_text()
     assert page.get_by_role("textbox", name="문서 제목", exact=True).is_disabled()
     page.reload()
     page.get_by_role("button", name="＋ 새 문서", exact=True).click()
