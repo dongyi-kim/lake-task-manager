@@ -2,6 +2,7 @@
 // 입력 디바운스 → /api/search. Jira 결과는 티켓 다이얼로그로, Confluence 는 문서 화면으로.
 // 스코프 토글(소속 한정 ↔ 전체), 키보드 ↑↓/Enter/Esc. updated: 2026-07-15
 import { api } from "../../lib/api.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import { ymdhm } from "../../lib/fmt.js";
 import { forgetRecent, hydrateRecent, recentItems, recordOpen, stripTags } from "../../lib/recent.js";
 import Avatar from "./Avatar.js";
@@ -18,7 +19,7 @@ const RECENT_FETCH = 100;
 
 export default {
   name: "SearchOverlay",
-  components: { Avatar, RequestNotice },
+  components: { DialogNoticeScope, Avatar, RequestNotice },
   emits: ["close", "open-ticket"],
   data() {
     // 소스별로 **따로** 채운다 — 셋을 다 기다리지 않고 오는 대로 보인다.
@@ -244,6 +245,7 @@ export default {
         <span v-if="loading" class="spinner"></span>
         <button class="sr-x" @click="$emit('close')" aria-label="닫기">✕</button>
       </div>
+      <DialogNoticeScope inset>
 
       <div class="sr-opts">
         <button class="sr-optbtn" :class="{ open: optsOpen }" @click="optsOpen = !optsOpen">
@@ -341,6 +343,7 @@ export default {
           </div>
         </template>
       </div>
+      </DialogNoticeScope>
     </div>
   </div>`,
 };

@@ -1,20 +1,9 @@
 /* Shared contextual failure notice. All colors follow the active application theme. */
-.connection-notice-host { position: fixed; inset: 0 0 auto; z-index: 14000; }
-.connection-notice-host .stbanner, .connection-notice-host .stbanner.login-notice { position: relative; inset: auto; transform: none;
-  width: 100%; max-width: none; border-radius: 0; box-shadow: none;
-  border: 0; border-bottom: 1px solid var(--border-hi); background: var(--panel); }
-body { padding-top: var(--connection-notice-height, 0px); }
-header.top { top: var(--connection-notice-height, 0px); }
-body .tkt-page, body .wrap.wrap-confluence { height: calc(100dvh - var(--connection-notice-height, 0px)); }
-body .tracking-reference { height: calc(100dvh - 46px - var(--connection-notice-height, 0px)); }
-body .conf-compact .conf-panel { top: var(--connection-notice-height, 0px);
-  height: calc(100dvh - var(--connection-notice-height, 0px)); }
-body .tkt-ov, body .tkt-ov.expanded, body .nk-ov, body .trx-ov, body .blk-ov, body .ticket-action-overlay {
-  padding-top: calc(40px + var(--connection-notice-height, 0px));
-}
-body .tkt-ov .tkt-dlg, body .tkt-ov.expanded .tkt-dlg, body .ticket-action-dialog {
-  max-height: calc(100dvh - 80px - var(--connection-notice-height, 0px));
-}
+.dialog-notices { flex: none; box-sizing: border-box; min-width: 0;
+  max-height: min(128px, 22dvh); overflow: auto; }
+.dialog-notices.inset { padding-inline: 16px; }
+.dialog-notices:empty { display: none; }
+.dialog-notices > .request-notice { margin-block: 4px; }
 .request-notice {
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
   min-width: 0; margin: 6px 0; padding: 0; border: 0;
@@ -60,7 +49,6 @@ body .tkt-ov .tkt-dlg, body .tkt-ov.expanded .tkt-dlg, body .ticket-action-dialo
   word-break: keep-all; overflow-wrap: anywhere;
 }
 @media (max-width: 600px) {
-  .connection-notice-host button { min-height: 44px; }
   .request-notice button, .request-failure-dialog button { min-height: 32px; }
   .request-failure-dialog { padding: 14px 16px; }
 }

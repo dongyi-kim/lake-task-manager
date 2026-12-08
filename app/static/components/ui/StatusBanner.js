@@ -1,4 +1,4 @@
-// StatusBanner.js — 화면 상단 플로팅 알림.
+// Persistent connection toast in the shared ToastStack.
 //
 // 지금 보고 있는 것이 **언제 기준의 데이터인지** 말한다. 오프라인이거나 세션이 끊긴 동안에도
 // 앱은 캐시로 계속 돌아가는데, 그 사실을 안 알리면 사용자는 낡은 숫자를 최신으로 믿는다.
@@ -41,7 +41,6 @@ export default {
     window.addEventListener('workspace-config-updated', this._workspaceChanged);
     this.tick();
     this._t = setInterval(this.tick, POLL_MS);
-    // 다운로드 알림은 우하단 ToastStack 이 맡는다(여기선 상단 오프라인/인증중 배너만).
   },
   unmounted() {
     clearInterval(this._t);
@@ -68,14 +67,13 @@ export default {
     },
   },
   template: `
-  <div>
-  <div v-if="show" class="stbanner" :class="mode" role="status">
-    <span class="stb-dot"></span>
-    <b>{{ label }}</b>
-    <span class="stb-stale">지금 보는 데이터는 최신이 아닙니다 · {{ since }}</span>
-    <span class="stb-hint">{{ detail }}</span>
-    <button class="login-btn" type="button" @click="tick">연결 다시 확인</button>
-    <button class="stb-x" @click="hidden = true" title="이 알림 닫기">×</button>
-  </div>
+  <div v-if="show" class="toast connection-toast connection-status" :class="mode" role="status">
+    <div class="toast-body">
+      <b class="toast-t">{{ label }}</b>
+      <span class="connection-copy">{{ since }} · 연결되면 갱신됩니다.</span>
+      <span class="connection-copy">{{ detail }}</span>
+      <button class="toast-act" type="button" @click="tick">연결 다시 확인</button>
+    </div>
+    <button class="toast-x" type="button" @click="hidden = true" title="이 알림 닫기" aria-label="이 알림 닫기">×</button>
   </div>`,
 };

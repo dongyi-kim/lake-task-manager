@@ -86,7 +86,7 @@ def test_search_permission_failure_keeps_other_service_and_never_requests_login(
       };
     """)
     page.evaluate("vm.q = 'fixture'")
-    notice = page.locator('.sr-sec .request-notice[data-kind="permission"]')
+    notice = page.locator('.sr-box > .dialog-notices .request-notice[data-kind="permission"]')
     expect(notice).to_be_visible()
     expect(page.get_by_text("Retained document", exact=True)).to_be_visible()
     expect(notice.get_by_role("button", name="Jira 로그인", exact=True)).to_have_count(0)

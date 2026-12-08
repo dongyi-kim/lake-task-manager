@@ -1,6 +1,7 @@
 // AI 연결 설정. provider 고정 탭이 아니라 사용자가 이름 붙인 config 목록을 관리한다.
 // 후보를 편집·검증하는 동안 현재 활성 config는 바뀌지 않고, 마지막 '이 설정 사용'에서만 바뀐다.
 import { agentApi } from "../../lib/agentApi.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import { api } from "../../lib/api.js";
 import { responseFailure, userFacingFailure } from "../../lib/requestFailure.js";
 import RequestNotice from "./RequestNotice.js";
@@ -32,7 +33,7 @@ const PROVIDERS = [
 
 export default {
   name: "AgentSettingsDialog",
-  components: { RequestNotice },
+  components: { DialogNoticeScope, RequestNotice },
   emits: ["close", "saved"],
   data() {
     return {
@@ -44,7 +45,7 @@ export default {
         embedRevision: "", embedPrecision: "", embedDimension: "", embedNormalization: "" },
       models: { chat: [], simple: [], embed: [], total: 0, error: "" },
       comboOpen: "", comboAll: false, authEdit: null, authProbe: null, probe: null,
-      verify: null, verifyBusy: false, addOpen: false, addName: "", addProvider: "openai",
+      verify: null, verifyBusy: false, addOpen: false, addError: null, addName: "", addProvider: "openai",
       userPrompt: "", showProjPrompt: false, index: null,
       extras: { langfusePublicKey: "", langfuseSecretKey: "", langfuseHost: "" },
     };
@@ -119,13 +120,13 @@ export default {
     },
     async createConfig() {
       if (this.saving) return;
-      if (!this.addName.trim()) { this.err = userFacingFailure(null, "설정 이름을 입력하세요.", { service: "ai", kind: "validation" }); return; }
-      this.saving = true; this.err = "";
+      if (!this.addName.trim()) { this.addError = userFacingFailure(null, "설정 이름을 입력하세요.", { service: "ai", kind: "validation" }); return; }
+      this.saving = true; this.addError = null;
       try {
         const r = await agentApi.createConfig(this.addName.trim(), this.addProvider);
         this.addOpen = false; this.addName = "";
         await this.load(r.config.id);
-      } catch (e) { this.err = aiFailure(e); }
+      } catch (e) { if (this.addOpen) this.addError = aiFailure(e); else this.err = aiFailure(e); }
       finally { this.saving = false; }
     },
     async importLegacy(old) {
@@ -249,16 +250,17 @@ export default {
   <div class="ag-back" @click.self="$emit('close')">
     <div class="ag-dlg ag-config-dlg">
       <div class="ag-h"><h3>AI 에이전트 연결 설정</h3><button class="ag-x" @click="$emit('close')">✕</button></div>
+      <DialogNoticeScope inset>
       <div v-if="!st && !err" class="ag-body">불러오는 중…</div>
       <RequestNotice v-if="err && !st" :error="err" service="ai" context="AI 연결 설정" operation="write" />
       <div v-if="st" class="ag-config-layout">
         <aside class="ag-config-list">
-          <div class="ag-config-list-head"><b>내 설정</b><button class="ag-mini" @click="addOpen = true">+ 추가</button></div>
+          <div class="ag-config-list-head"><b>내 설정</b><button class="ag-mini" @click="addError = null; addOpen = true">+ 추가</button></div>
           <button v-for="c in configs" :key="c.id" class="ag-config-item" :class="{ on: c.id === selectedId }" @click="selectConfig(c.id)">
             <span><b>{{ c.name }}</b><em>{{ providerLabel(c.provider) }}</em></span>
             <small v-if="c.verified" class="active">사용 중</small><small v-else-if="c.active">재확인</small><small v-else-if="c.authOk && c.modelsOk">확인됨</small>
           </button>
-          <div v-if="!configs.length" class="ag-config-empty">등록한 연결 없음<br><button class="ag-mini" @click="addOpen = true">첫 설정 추가</button></div>
+          <div v-if="!configs.length" class="ag-config-empty">등록한 연결 없음<br><button class="ag-mini" @click="addError = null; addOpen = true">첫 설정 추가</button></div>
           <div v-for="old in (st.legacyCandidates || [])" :key="'legacy-' + old.provider" class="ag-legacy">
             <b>이전 설정 발견</b><span>{{ providerLabel(old.provider) }} · {{ old.chatModel || '모델 미설정' }}</span>
             <button class="ag-mini" :disabled="saving" @click="importLegacy(old)">가져오기</button>
@@ -344,9 +346,16 @@ export default {
       </div>
       <div class="ag-act"><button class="ag-cancel" @click="$emit('close')">닫기</button></div>
 
-      <div v-if="addOpen" class="ag-back inner" @click.self="addOpen = false"><div class="ag-dlg small"><div class="ag-h"><h3>연결 설정 추가</h3><button class="ag-x" @click="addOpen = false">✕</button></div><div class="ag-body"><label class="ag-f"><span>설정 이름</span><input v-model="addName" autofocus placeholder="예: 개인 OpenAI, 사내 AOAI"></label><label class="ag-f"><span>연결 방식</span><select v-model="addProvider"><option v-for="p in addProviders" :key="p.k" :value="p.k">{{ p.label }}</option></select></label><div class="ag-hint">같은 연결 방식도 이름을 달리해 여러 개 등록 가능</div></div><div class="ag-act"><button class="ag-ok" :disabled="saving" @click="createConfig">추가</button><button class="ag-cancel" @click="addOpen = false">취소</button></div></div></div>
+      <div v-if="addOpen" class="ag-back inner" @click.self="addOpen = false"><div class="ag-dlg small"><div class="ag-h"><h3>연결 설정 추가</h3><button class="ag-x" @click="addOpen = false">✕</button></div>
+      <DialogNoticeScope inset><RequestNotice :error="addError" service="ai" context="연결 설정 추가" operation="write" /><div class="ag-body"><label class="ag-f"><span>설정 이름</span><input v-model="addName" autofocus placeholder="예: 개인 OpenAI, 사내 AOAI"></label><label class="ag-f"><span>연결 방식</span><select v-model="addProvider"><option v-for="p in addProviders" :key="p.k" :value="p.k">{{ p.label }}</option></select></label><div class="ag-hint">같은 연결 방식도 이름을 달리해 여러 개 등록 가능</div></div><div class="ag-act"><button class="ag-ok" :disabled="saving" @click="createConfig">추가</button><button class="ag-cancel" @click="addOpen = false">취소</button></div>
+        </DialogNoticeScope>
+      </div></div>
 
-      <div v-if="authEdit" class="ag-back inner" @click.self="authEdit = null"><div class="ag-dlg small"><div class="ag-h"><h3>{{ form.name }} 인증 정보</h3><button class="ag-x" @click="authEdit = null">✕</button></div><div class="ag-body"><label v-for="f in authFields" :key="f[0]" class="ag-f"><span>{{ f[1] }}</span><input :type="f[3] ? 'password' : 'text'" v-model="authEdit.values[f[0]]" :placeholder="hasKey(f[0]) ? keyShown(f[0]) + ' (비우면 유지)' : f[2]"></label><RequestNotice v-if="authEdit.err" :error="authEdit.err" service="ai" context="인증 정보 저장" operation="write" /></div><div class="ag-act"><button class="ag-ok" :disabled="authEdit.busy" @click="applyAuth">{{ authEdit.busy ? '확인 중…' : '저장하고 연결 확인' }}</button><button class="ag-cancel" @click="authEdit = null">취소</button></div></div></div>
+      <div v-if="authEdit" class="ag-back inner" @click.self="authEdit = null"><div class="ag-dlg small"><div class="ag-h"><h3>{{ form.name }} 인증 정보</h3><button class="ag-x" @click="authEdit = null">✕</button></div>
+      <DialogNoticeScope inset><div class="ag-body"><label v-for="f in authFields" :key="f[0]" class="ag-f"><span>{{ f[1] }}</span><input :type="f[3] ? 'password' : 'text'" v-model="authEdit.values[f[0]]" :placeholder="hasKey(f[0]) ? keyShown(f[0]) + ' (비우면 유지)' : f[2]"></label><RequestNotice v-if="authEdit.err" :error="authEdit.err" service="ai" context="인증 정보 저장" operation="write" /></div><div class="ag-act"><button class="ag-ok" :disabled="authEdit.busy" @click="applyAuth">{{ authEdit.busy ? '확인 중…' : '저장하고 연결 확인' }}</button><button class="ag-cancel" @click="authEdit = null">취소</button></div>
+        </DialogNoticeScope>
+      </div></div>
+      </DialogNoticeScope>
     </div>
   </div>`,
 };

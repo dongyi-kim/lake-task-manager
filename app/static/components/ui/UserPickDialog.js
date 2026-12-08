@@ -4,13 +4,14 @@
 // 표시이름(본명 + 소속)을 보여 준다 — 동명이인이 있으면 본명만으론 누구인지 못 고른다.
 // 빈 검색어에서는 이 티켓 관련자가 먼저 뜬다(서버가 티켓 key 로 판단).
 import Avatar from "./Avatar.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from "./RequestNotice.js";
 import { fromBackdrop } from "../../lib/backdrop.js";
 import { createUserTypeahead, defaultUserSuggestions, rememberUser } from "../../lib/userSuggestions.js";
 
 export default {
   name: "UserPickDialog",
-  components: { Avatar, RequestNotice },
+  components: { DialogNoticeScope, Avatar, RequestNotice },
   props: { ticket: { type: String, required: true }, current: { type: String, default: "" } },
   emits: ["close", "pick"],
   data() { return { q: "", who: defaultUserSuggestions([], []), hi: 0, loading: true, error: null, failedQuery: null }; },
@@ -47,6 +48,7 @@ export default {
     <div class="trx up">
       <div class="trx-h"><b>담당자 변경</b><span class="trx-key">{{ ticket }}</span>
         <button class="trx-x" @click="$emit('close')" title="닫기">×</button></div>
+      <DialogNoticeScope inset>
       <div class="up-b">
         <input ref="q" :value="q" @input="q = $event.target.value; search($event.target.value)"
                @keydown="onKey" placeholder="이름 또는 사번으로 검색">
@@ -63,6 +65,7 @@ export default {
           <div v-if="!who.length && !error" class="tkm-note">{{ loading ? '찾는 중…' : '결과가 없습니다.' }}</div>
         </div>
       </div>
+      </DialogNoticeScope>
     </div>
   </div>`,
 };

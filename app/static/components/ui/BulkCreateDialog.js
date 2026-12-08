@@ -14,6 +14,7 @@
 //
 // 규칙·예제·프롬프트는 lib/bulkSchema.js 단일 소스. 서버 검증기는 app/domain/bulk.py.
 import { api } from "../../lib/api.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from './RequestNotice.js';
 import { copyText } from "../../lib/ticketlink.js";
 import { pushToast } from "../../lib/toast.js";
@@ -65,7 +66,7 @@ export default {
     }, function() {
       return !!this.creationRun?.chunks.some(chunk => chunk.attempted) && !bulkRunResult(this.creationRun).ok;
     })],
-  components: { RequestNotice, JsonEditor, TypeBadge, PriIcon, Avatar, DueText },
+  components: { DialogNoticeScope, RequestNotice, JsonEditor, TypeBadge, PriIcon, Avatar, DueText },
   props: { mode: { type: String, required: true } },     // 'task' | 'subtask'
   emits: ["close", "done"],
   data() {
@@ -437,6 +438,7 @@ export default {
         <span class="blk-h-s" v-else>{{ items.length }}건</span>
         <button class="lp-x" :disabled="busy" @click="preserveAndClose" aria-label="닫기">✕</button>
       </div>
+      <DialogNoticeScope inset>
 
       <!-- ── 1) 입력 ─────────────────────────────────────────────── -->
       <div v-if="step === 'input'" class="blk-body" :class="{ 'guide-hidden': guideHidden }"
@@ -638,6 +640,7 @@ export default {
           <button class="cmt-ed-btn primary" :disabled="busy" @click="preserveAndClose">닫기</button>
         </template>
       </div>
+      </DialogNoticeScope>
     </div>
   </div>`,
   setup() { return { fromBackdrop }; },

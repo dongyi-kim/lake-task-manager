@@ -1,8 +1,9 @@
 import { api } from "../../lib/api.js";
 import RequestNotice from './RequestNotice.js';
+import DialogNoticeScope from './DialogNoticeScope.js';
 import { CONFLUENCE_MACROS, macroDefinition, macroDefaults } from "../../lib/confluenceMacros.js";
 export default {
-  components: {RequestNotice},
+  components: {RequestNotice, DialogNoticeScope},
   props: { initial: Object, editing: Boolean }, emits: ["apply", "close"],
   data() { return { name: this.initial.name || "expand", config: { ...JSON.parse(JSON.stringify(this.initial.config || {})), params: { ...macroDefaults(this.initial.name || "expand"), ...this.initial.config?.params } },
     query: "", results: [], searching: false, error: "", requestError: null, next: null, definitions: CONFLUENCE_MACROS }; },
@@ -45,6 +46,7 @@ export default {
   },
   template: `<div class="conf-macro-overlay" @keydown.tab="trap" @keydown.esc.stop.prevent="$emit('close')"><section role="dialog" aria-modal="true" aria-label="Confluence 매크로 설정" class="conf-macro-dialog">
     <header><h3>매크로 설정</h3><button type="button" class="btn" @click="$emit('close')" aria-label="매크로 설정 닫기">✕</button></header>
+    <DialogNoticeScope>
     <label>종류<select ref="first" v-model="name" :disabled="editing" @change="change"><option v-for="item in definitions" :value="item.name">{{item.label}} · {{item.name}}</option><option v-if="!definition" :value="name">{{name}}</option></select></label>
     <p v-if="!definition">이 매크로는 원본 설정과 내용을 보존합니다. Confluence에서 수정하세요.</p>
     <template v-if="definition"><label v-for="field in fields" :key="field.key">{{field.label}}
@@ -58,7 +60,8 @@ export default {
       <p v-if="searching" role="status">문서 검색 중…</p><button v-for="row in results" class="conf-macro-result" @click="pick(row)">{{row.title}} <small>{{row.space?.key}}</small></button>
       <button v-if="next !== null && results.length" class="btn" :disabled="searching" @click="search(true)">검색 결과 더 보기</button>
     </div></template><RequestNotice :error="requestError" service="confluence" context="참조 문서 검색" :retry="search" :busy="searching" />
-    <p v-if="error" role="alert" class="conf-error">{{error}}</p>
+    <RequestNotice v-if="error" :error="{kind:'validation',publicMessage:error}" service="app" context="매크로 입력" operation="write" />
     <footer><button class="btn" @click="$emit('close')">취소</button><button v-if="definition" class="btn primary" @click="apply">{{editing ? '적용' : '삽입'}}</button></footer>
+    </DialogNoticeScope>
   </section></div>`,
 };

@@ -15,6 +15,7 @@
 //     (버튼이 둘이면 안 된다) 에디터의 submit() 을 ref 로 부른다 — 이미지 업로드·초안 정리가
 //     그 안에 들어 있어, 밖에서 다시 짜면 반드시 어긋난다.
 import { api } from "../../lib/api.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from './RequestNotice.js';
 import { userFacingFailure } from '../../lib/requestFailure.js';
 import Avatar from "./Avatar.js";
@@ -28,7 +29,7 @@ export default {
   name: "TransitionDialog",
   mixins: [formDraft(function () { return this.pendingScope(); },
     ["days", "hours", "minutes", "resolution", "user", "transitionMutationId", "pendingTransitionPayload"], "ed")],
-  components: { RequestNotice, Avatar, CommentEditor },
+  components: { DialogNoticeScope, RequestNotice, Avatar, CommentEditor },
   props: { ticket: { type: String, required: true }, transition: { type: Object, required: true } },
   emits: ["close", "done"],
   data() {
@@ -250,6 +251,7 @@ export default {
         <span class="trx-key">{{ ticket }}</span>
         <button class="trx-x" @click="closeGuarded" title="닫기">×</button>
       </div>
+      <DialogNoticeScope inset>
 
       <div v-if="unsupported.length" class="trx-block">
         이 전이는 앱에서 처리할 수 없는 필수 항목이 있습니다 — <b>{{ unsupported.join(', ') }}</b>.
@@ -323,6 +325,7 @@ export default {
           {{ busy ? '처리 중…' : (transition.to || '전이') + ' 로 이동' }}
         </button>
       </div>
+      </DialogNoticeScope>
     </div>
   </div>`,
 };

@@ -70,7 +70,7 @@ def test_search_details_owns_enter_and_arrow_keys(notice_ui):
         :only==='confluence'?{confluence:{error:'SEARCH_DETAIL_TRACE',status:403}}:{bitbucket:{items:[]}};
     """,{})
     page.evaluate("childVm.q='DL-1'")
-    notice=page.locator('.sr-sec .request-notice[data-kind=permission]')
+    notice=page.locator('.sr-box > .dialog-notices .request-notice[data-kind=permission]')
     with notice_details(page,notice) as details:
         active=page.evaluate('childVm.active')
         page.keyboard.press('ArrowDown')

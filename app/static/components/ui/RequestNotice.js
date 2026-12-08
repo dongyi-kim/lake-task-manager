@@ -1,8 +1,11 @@
 import { requestFailure } from '../../lib/requestFailure.js';
 import RequestFailureDetails from './RequestFailureDetails.js';
+import { DIALOG_NOTICE_HOST } from './DialogNoticeScope.js';
 
 export default {
   name: 'RequestNotice',
+  inheritAttrs: false,
+  inject: {resolveNoticeHost:{from:DIALOG_NOTICE_HOST,default:null}},
   components: {RequestFailureDetails},
   props: {
     error: { type: [Object, String], default: null },
@@ -28,6 +31,7 @@ export default {
     window.removeEventListener('service-auth-ok', this._authRestored);
   },
   computed: {
+    noticeHost() { return this.resolveNoticeHost?.() || null; },
     failure() {
       const failure = requestFailure(this.actionError || this.error, this);
       if (!this.authRestored || !failure) return failure;
@@ -67,7 +71,7 @@ export default {
       window.dispatchEvent(new CustomEvent('request-service-login', { detail: { service: this.failure.service } }));
     },
   },
-  template: `<section v-if="failure" class="request-notice" :data-kind="failure.kind"
+  template: `<Teleport :to="noticeHost || 'body'" :disabled="!noticeHost"><section v-if="failure" class="request-notice" :data-kind="failure.kind" v-bind="$attrs"
       :class="{'is-pending': working || ['auth-pending','auth-recovered'].includes(failure.kind)}"
       :role="disabled || failure.kind === 'auth-pending' ? 'status' : 'alert'" :aria-busy="disabled">
     <span class="request-notice-title" :title="(context ? context + ' · ' : '') + (working ? progressText : failure.summary)">{{ context ? context + ' · ' : '' }}{{ working ? progressText : failure.summary }}</span>
@@ -78,5 +82,5 @@ export default {
         <button type="button" @click="openDetails">상세 보기</button>
       </div>
     <RequestFailureDetails v-if="detailsSnapshot" :failure="detailsSnapshot.failure" :context="detailsSnapshot.context" :cached="detailsSnapshot.cached" @close="detailsSnapshot = null" />
-  </section>`,
+  </section></Teleport>`,
 };

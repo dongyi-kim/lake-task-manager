@@ -270,7 +270,7 @@ def test_storage_failure_keeps_visible_editor_and_cancel_can_retry(editor_browse
       };
     }""")
     editor.fill("저장 실패해도 작성 내용 유지")
-    page.locator(".tkt-compose-editor [role=alert]").wait_for()
+    page.locator(".tkt-dlg > .dialog-notices .request-notice").filter(has_text="초안").wait_for()
     page.locator(".tkt-compose-editor").get_by_role("button", name="취소", exact=True).click()
     assert editor.is_visible()
     assert "저장 실패해도 작성 내용 유지" in editor.inner_text()

@@ -9,6 +9,7 @@
 // 대신 마우스를 올리면 배경이 들어와 "여기 누를 수 있다" 를 알린다.
 import { api } from "../../lib/api.js";
 import RequestNotice from './RequestNotice.js';
+import { userFacingFailure } from '../../lib/requestFailure.js';
 import Avatar from "./Avatar.js";
 import PriIcon, { priRankOf } from "./PriIcon.js";
 import TypeBadge from "./TypeBadge.js";
@@ -45,7 +46,7 @@ export default {
   },
   emits: ["saved", "pick"],
   data() {
-    return { open: false, busy: false, err: "", saveError: null, q: "", opts: [], hi: 0, lookupSeq: 0,
+    return { open: false, busy: false, err: "", saveError: null, lookupError: null, q: "", opts: [], hi: 0, lookupSeq: 0,
              draft: null, who: [], dateDraft: "",   // 날짜 텍스트 입력(자동 YYYY-MM-DD 포맷)
              // 팝업을 body 로 teleport 해 fixed 로 띄운다 — 안 그러면 스크롤되는 다이얼로그
              // (overflow:auto) 안에 갇혀 긴 목록이 잘린다. popStyle 은 트리거 기준 위치.
@@ -97,7 +98,7 @@ export default {
     start() {
       if (!this.editable || this.busy) return;
       window.dispatchEvent(new CustomEvent("fe-open", { detail: this._id() }));
-      this.open = true; this.err = ""; this.q = ""; this.hi = 0;
+      this.open = true; this.err = ""; this.lookupError = null; this.q = ""; this.hi = 0;
       this.lookupSeq += 1;                         // 이전에 닫힌 팝업의 늦은 응답 무효화
       // 트리거 기준으로 팝업을 놓고, 스크롤/리사이즈 때 따라오게 한다(닫히면 뗀다).
       this.$nextTick(() => this._place());
@@ -163,7 +164,7 @@ export default {
       this.popStyle = style;
     },
     close() {
-      this.open = false; this.q = ""; this.err = "";
+      this.open = false; this.q = ""; this.err = ""; this.lookupError = null;
       this.lookupSeq += 1;
       for (const ta of [this._ta, this._taLbl, this._taEp]) if (ta) ta.cancel();
       window.removeEventListener("scroll", this._place, true);
@@ -194,7 +195,7 @@ export default {
     },
     searchEpics(q) {
       q = String(q || "");
-      this.err = "";
+      this.lookupError = null;
       const token = ++this.lookupSeq;
       if (!q) {
         // 최근 열어본 Epic 및 최근 Task의 소속 Epic은 브라우저 미러에서 바로 만든다.
@@ -205,21 +206,21 @@ export default {
         if (this._taEp) this._taEp.cancel();
         api.options("epics", "").then((r) => {
           if (this._lookupCurrent(token, q)) this.opts = this._prepRecent(base.concat(r || []), (e) => e.key || e.id);
-        }).catch(() => {
-          if (this._lookupCurrent(token, q)) this.err = "Epic 목록을 불러오지 못했습니다. 없음·최근 항목은 계속 선택할 수 있습니다.";
+        }).catch(error => {
+          if (this._lookupCurrent(token, q)) this.lookupError = userFacingFailure(error, "Epic 목록을 불러오지 못했습니다. 없음·최근 항목은 계속 선택할 수 있습니다.", {service:'jira'});
         });
         return;
       }
       this._taEp = this._taEp || createTypeahead((x) => api.options("epics", x), { minLen: 1 });
       this._taEp.run(q).then((r) => {
         if (r != null && this._lookupCurrent(token, q)) this.opts = r || [];
-      }).catch(() => {
-        if (this._lookupCurrent(token, q)) this.err = "Epic 검색에 실패했습니다. 잠시 후 다시 입력해 주세요.";
+      }).catch(error => {
+        if (this._lookupCurrent(token, q)) this.lookupError = userFacingFailure(error, "Epic 검색에 실패했습니다. 잠시 후 다시 입력해 주세요.", {service:'jira'});
       });
     },
     searchWho(q) {
       q = String(q || "");
-      this.err = "";
+      this.lookupError = null;
       const token = ++this.lookupSeq;
       if (!q) {
         const base = (this.choices || []).filter((u) => u && typeof u === "object");
@@ -228,8 +229,8 @@ export default {
       this._ta.run(q).then((r) => {
         if (!r || !this._lookupCurrent(token, q)) return;
         this.who = r;
-      }).catch(() => {
-        if (this._lookupCurrent(token, q)) this.err = "사용자 목록을 불러오지 못했습니다. 없음·최근 항목은 계속 선택할 수 있습니다.";
+      }).catch(error => {
+        if (this._lookupCurrent(token, q)) this.lookupError = userFacingFailure(error, "사용자 목록을 불러오지 못했습니다. 없음·최근 항목은 계속 선택할 수 있습니다.", {service:'jira'});
       });
     },
     // ── 최근 사용값(이 필드에서 내가 고른 값) — 기본 목록 상단에 우선 노출 ──
@@ -334,6 +335,7 @@ export default {
             :title="label + ' 수정'"><slot>{{ display || value || '—' }}</slot></button>
     <span v-else class="fe-ro" :title="roHint"><slot>{{ display || value || '—' }}</slot></span>
     <RequestNotice :error="saveError" :context="label + ' 저장'" operation="write" />
+    <RequestNotice :error="lookupError" :context="label + ' 목록'" />
 
     <Teleport to="body">
     <span v-if="open" ref="pop" class="fe-pop fe-pop-fixed" :class="{ wide: isEpic, users: isUser }"

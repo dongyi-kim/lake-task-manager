@@ -1,10 +1,11 @@
 import { localMcpApi } from "../../lib/localMcpApi.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import { copyText } from "../../lib/ticketlink.js";
 import RequestNotice from "./RequestNotice.js";
 
 export default {
   name: "LocalMcpDialog",
-  components: { RequestNotice },
+  components: { DialogNoticeScope, RequestNotice },
   emits: ["close"],
   data() {
     return { status: null, profile: "all", busy: "", error: null, errorOperation: "read", errorAction: "", notice: "", secret: "", manualCopy: "" };
@@ -118,6 +119,7 @@ export default {
           <h2 id="mcp-title">로컬 MCP 연결</h2>
           <button ref="closeButton" class="mcp-close" aria-label="로컬 MCP 설정 닫기" @click="$emit('close')">✕</button>
         </header>
+        <DialogNoticeScope>
         <div class="mcp-body">
           <p class="mcp-intro">이 PC의 에이전트가 LTM의 Jira 기능과 캐시를 함께 사용합니다.</p>
           <div v-if="!status && busy" class="mcp-note" role="status">연결 설정을 불러오는 중…</div>
@@ -171,6 +173,7 @@ export default {
           <button :disabled="!!busy" @click="load">{{ busy === 'load' ? '확인 중…' : '상태 새로고침' }}</button>
           <button @click="$emit('close')">닫기</button>
         </footer>
+        </DialogNoticeScope>
       </section>
     </div>
   </Teleport>`,

@@ -1,4 +1,5 @@
 import { api } from '../../lib/api.js';
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from './RequestNotice.js';
 import { userFacingFailure } from '../../lib/requestFailure.js';
 import { newMutationId } from '../../lib/mutationId.js';
@@ -7,7 +8,7 @@ import { pushToast } from '../../lib/toast.js';
 
 export default {
   name: 'TicketActionDialog',
-  components: { RequestNotice },
+  components: { DialogNoticeScope, RequestNotice },
   props: { ticketKey: String, summary: String, action: String },
   emits: ['close', 'done'],
   mixins: [formDraft(function () { return 'ticket-action:' + this.action + ':' + this.ticketKey; },
@@ -75,6 +76,7 @@ export default {
           :aria-label="action === 'clone' ? '티켓 복제' : '티켓 삭제'" @submit.prevent="submit">
       <header><h2>{{ action === 'clone' ? '티켓 복제' : '티켓 삭제' }}</h2><span>{{ ticketKey }}</span>
         <button type="button" class="tb-btn" :disabled="busy" @click="close" aria-label="닫기">✕</button></header>
+      <DialogNoticeScope>
       <template v-if="action === 'clone'">
         <label class="ticket-action-title">새 티켓 제목<input ref="title" v-model="summaryDraft" maxlength="255"
           :disabled="busy || !!pendingPayload" required></label>
@@ -92,5 +94,6 @@ export default {
         <button ref="cancel" type="button" class="tb-btn" :disabled="busy" @click="close">취소</button>
         <button type="submit" class="tb-btn action-submit" :class="{danger: action === 'delete'}" :disabled="busy || !formDraftReady">
           {{ busy ? '처리 중…' : pendingPayload ? '같은 요청으로 다시 확인' : action === 'clone' ? '복제' : '삭제' }}</button></footer>
+      </DialogNoticeScope>
     </form></div></Teleport>`,
 };
