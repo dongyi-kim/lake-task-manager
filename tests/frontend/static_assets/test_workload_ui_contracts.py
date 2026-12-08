@@ -29,11 +29,15 @@ def test_failed_people_retry_individually_without_refreshing_successful_rows():
     assert "this.pstat[pid] = r;" in view
     assert "retryFailedPeople(kind = null)" in view
     assert "retryPerson(pid)" in view
-    assert '@click.stop="retryPerson(p.id)"' in view
+    assert ':error="personFailure(p.id)"' in view
+    assert ':retry="() => retryPerson(p.id)"' in view
+    retry_person = view[view.index("retryPerson(pid) {"):view.index("_loadPeople(pids, preserve = false)")]
+    assert "this._loadPeople([pid], true);" in retry_person
+    assert "this.load(" not in retry_person
     assert "불러오는 중… (재시도: " in view
     assert "일시 오류 · 자동 재시도" not in view
     assert "loading: retrying, retrying, errorKind: kind" in view
-    assert "failed(pid, kind, (e && e.message) || String(e), true, nextAttempt);" in view
+    assert "failed(pid, kind, (e && e.message) || String(e), true, nextAttempt, e);" in view
     assert "새로고침으로 재시도" not in view
 
 
@@ -58,7 +62,7 @@ def test_partial_parent_resolution_keeps_counts_and_rows_visible_during_targeted
     api = (STATIC / "lib" / "api.js").read_text(encoding="utf-8")
 
     assert "if (r && r.partial && r.retryable)" in view
-    assert "this.pstat[pid] = Object.assign({}, r" in view
+    assert "this.pstat[pid] = Object.assign({}, retained.get(pid) || r" in view
     assert "queue.push({ pid, attempt: nextAttempt" in view
     assert "onPartial: (rows, attempt, error)" in view
     assert 'bucketState("partial"' in view
@@ -87,7 +91,8 @@ def test_detail_buckets_have_independent_state_and_retry_only_the_failed_bucket(
     assert "open: bucketState(), inProgress: bucketState(), done7d: bucketState()" in view
     assert "retryBucket(id, bucket)" in view
     assert 'this._loadDetailBucket(id, bucket, { resetRows: false, priority: 40 });' in view
-    assert '@click.stop="retryBucket(p.id, c.k)"' in view
+    assert ':error="bucketFailure(p.id, c.k)"' in view
+    assert ':retry="() => retryBucket(p.id, c.k)" :cached="!!(tkd[p.id][c.k] || []).length"' in view
     assert 'bucketStateOf(p.id, c.k).status === \'success\'' in view
     # Only a confirmed permission loss removes retained rows; network/auth
     # failures retain them under a non-success state.
@@ -152,10 +157,11 @@ def test_incomplete_detail_and_due_risk_never_claim_normal_empty_results():
     assert "!dueRisk.over.length && !dueRisk.soon.length && dueRisk.complete" in view
     assert "const publish = () =>" in view
     assert "result.status === 'error' && prior?.status === 'success'" in view
-    assert "? { ...prior, refreshError: true, kind: result.kind }" in view
+    assert "? { ...prior, refreshError: true, kind: result.kind, error: result.error }" in view
     assert ": Object.assign({ id: p.id, bucket }, result);\n          publish();" in view
     assert "확인된 위험 없음 · 일부 항목 미확인" in view
-    assert 'v-if="dueRisk.failures && !dueRiskBusy"' in view
+    assert "if (!this.dueRisk?.failures) return null;" in view
+    assert ':error="dueRiskFailure()" service="jira" context="마감 위험" :retry="retryDueRisk" :busy="dueRiskBusy"' in view
     assert "if (!previous || (previous.status !== \"error\" && !previous.refreshError)" in view
     assert "curMod && curMod.peopleCount && !statsComplete ? '+' : ''" in view
     assert "statsComplete" in view

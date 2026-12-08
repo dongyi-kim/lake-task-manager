@@ -164,7 +164,8 @@ def test_mytasks_streams_leaf_models_and_hydrates_groups_without_stale_filter_ov
     assert "this._epicMetaKnown.delete(changedKey)" not in view
     assert "(this._epicMetaPending || (this._epicMetaPending = new Set())).add(changedKey)" in view
     assert "this._epicMetaKnown || (this._epicMetaKnown = new Map())" in view
-    assert 'title: kind === "auth" ? "일부 Task를 인증 문제로 불러오지 못했습니다"' in view
+    assert 'this.streamError = { ...error, errorKind: kind, partial: true };' in view
+    assert '<RequestNotice :error="err || streamError" service="jira" context="내 Task"' in view
     assert "Parent Task는 준비됨" not in view
     assert "mt-sub-sync-row" not in view
     # A changed filter stops not-yet-started child jobs. The server owns completed leaf caches,
@@ -217,7 +218,8 @@ def test_mytasks_quiet_refresh_keeps_visible_dom_and_patches_only_changed_keys()
     assert "export const TASK_RETRY_DELAYS = [800, 2400];" in model
     assert "this.load({ quiet: true, retryAttempt: attempt });" in view
     assert "streamHadOtherFailure && !streamHadAuthFailure" in view
-    assert "성공한 티켓은 그대로 두고 실패분만 다시 받습니다." in view
+    assert ':retry="() => load({ quiet: true })"' in view
+    assert ':busy="streamActive || retryPending" :cached="!!model"' in view
     assert "if (kind === \"permission\") continue" in view
     assert "key, view: { key, statusCategory: zone }" in view
     assert "Number(g.kidsDone) + doneDelta" in view

@@ -75,7 +75,8 @@ def test_ticket_timeline_is_deferred_and_never_blocks_loaded_dialog_sections():
     assert "this.loadTimeline(key, my);" in dialog
     toggle = dialog[dialog.index("async toggleChildTimeline"):dialog.index("hardRefresh()")]
     assert "api.ticketTimeline(key, true)" in toggle
-    assert 'v-else-if="timelineErr"' in dialog and "@click=\"retryTimeline\"" in dialog
+    assert 'v-else-if="timelineErr"' in dialog
+    assert '<RequestNotice :error="timelineErr" context="히스토리" :retry="retryTimeline"' in dialog
     assert ".tl-error button" in css
     # editmeta가 먼저 요청되어 완료된 본문/필드가 타임라인 때문에 읽기 전용으로 남지 않는다.
     assert dialog.index("api.editmeta(key)") < dialog.index("this.loadTimeline(key, my)")
