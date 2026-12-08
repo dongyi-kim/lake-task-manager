@@ -78,7 +78,7 @@ def test_bulk_ui_reconciles_lost_chunk_without_new_ids_or_false_failures():
     globalThis.deps={...mod,api:{},newMutationId:()=> 'bulk:dialog:id',formDraft:()=>({}),
       copyText:noops,pushToast:noops,fromBackdrop:noops,
       validateBulk:noops,exampleJson:noops,fieldDocs:noops,buildLlmPrompt:noops,categoryColor:noops,
-      errorLines:noops,RequestNotice:{},TypeBadge:{},JsonEditor:{},PriIcon:{},Avatar:{},DueText:{}};
+      errorLines:noops,DialogNoticeScope:{},RequestNotice:{},TypeBadge:{},JsonEditor:{},PriIcon:{},Avatar:{},DueText:{}};
     const names=Object.keys(globalThis.deps).join(',');
     const componentSource='const {'+names+'}=globalThis.deps;\n'+dialog.replace(/^import .*;$/gm,'');
     const {default:component}=await import('data:text/javascript;base64,'+Buffer.from(componentSource).toString('base64'));
