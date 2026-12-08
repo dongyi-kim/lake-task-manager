@@ -2,11 +2,12 @@
 // 제공 중인 /api/dev/* 를 카드로 나열: 새 탭 열기 + 인라인 실행(결과 미리보기).
 import { api } from "../../lib/api.js";
 import HierarchyProbe from "./devtools/HierarchyProbe.js";
+import RequestNotice from '../ui/RequestNotice.js';
 
 export default {
   name: "DevToolsView",
-  components: { HierarchyProbe },
-  data() { return { rev: "", tools: null, results: {}, running: {}, params: {} }; },
+  components: { HierarchyProbe, RequestNotice },
+  data() { return { rev: "", tools: null, results: {}, requestErrors: {}, running: {}, params: {} }; },
   async mounted() {
     const [h, t] = await Promise.all([
       api.health().catch(() => null),
@@ -33,6 +34,7 @@ export default {
         return;
       }
       this.running[id] = true;
+      this.requestErrors[id] = null;
       try {
         const path = this.pathOf(ep);
         this.results[id] = ep.method === "POST"
@@ -40,7 +42,7 @@ export default {
                                   body: JSON.stringify(ep.body || {}) })
           : await api.raw(path);
       } catch (e) {
-        this.results[id] = { error: String(e) };
+        this.requestErrors[id] = e;
       } finally {
         this.running[id] = false;
       }
@@ -78,7 +80,9 @@ export default {
           <a v-if="ep.method === 'GET'" class="dt-open" :href="pathOf(ep)" target="_blank" rel="noopener">새 탭 ↗</a>
         </div>
       </div>
-      <pre v-if="results[idOf(ep)]" class="dt-result">{{ pretty(results[idOf(ep)]) }}</pre>
+      <RequestNotice :error="requestErrors[idOf(ep)]" service="app" :context="ep.label"
+        :operation="ep.method === 'GET' ? 'read' : 'write'" :retry="ep.method === 'GET' ? () => run(ep) : null" />
+      <pre v-if="results[idOf(ep)] && !requestErrors[idOf(ep)]" class="dt-result">{{ pretty(results[idOf(ep)]) }}</pre>
     </div>
 
     <div v-if="tools && tools.bitbucket_base" class="dt-note">

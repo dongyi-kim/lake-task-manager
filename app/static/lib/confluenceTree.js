@@ -1,6 +1,7 @@
 import { api } from './api.js';
 import { pageTree } from './confluenceTreeModel.js';
 import { ConfluenceTreeQueue } from './confluenceTreeQueue.js';
+import { userFacingFailure } from './requestFailure.js';
 
 export default {
   data: () => ({ query: '', treePages: [], treeLoading: false, treeError: '',
@@ -41,7 +42,8 @@ export default {
         changed: rows => { if (this._treeQueue === queue) this.treePages = rows; },
         state: ({ loading, pending, errors }) => { if (this._treeQueue !== queue) return;
           this.treeLoading = loading; this.treePending = pending;
-          this.treeError = errors.length ? `일부 하위 문서를 불러오지 못했습니다. (${errors.length}개 영역)` : ''; },
+          this.treeError = errors.length ? userFacingFailure(errors, `일부 하위 문서를 불러오지 못했습니다. (${errors.length}개 영역)`,
+            {service:'confluence', partial:true}) : ''; },
       });
       this._treeQueue = queue;
       await queue.start();

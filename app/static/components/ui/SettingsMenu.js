@@ -1,8 +1,10 @@
 // SettingsMenu.js — 헤더 우상단 고정 설정 버튼. 클릭 시 드롭다운:
 //   · SSO 상태(Jira/Confluence/Bitbucket) — **서비스별로 개별·실시간** 표시(병렬 프로브 + 폴링)
 //   · **AI 에이전트 설정**(키·모델·연결 테스트) · 테마(다크/라이트) 토글 · Dev Tools · rev
-// 백엔드: /api/health · /api/dev/sso/{service}(서비스별) · /api/dev/tools · /api/login
+// 백엔드: /api/health · /api/dev/sso/{service}(서비스별) · /api/dev/tools
 import { api } from "../../lib/api.js";
+import { responseFailure, userFacingFailure } from "../../lib/requestFailure.js";
+import RequestNotice from "./RequestNotice.js";
 import { TYPEAHEAD_PRESETS, typeaheadDelay, setTypeaheadDelay } from "../../lib/typeahead.js";
 import { resetSeen } from "../../lib/guides.js";
 import CacheSettingsDialog from "./CacheSettingsDialog.js";
@@ -21,15 +23,15 @@ const HOTKEYS = [
 
 export default {
   name: "SettingsMenu",
-  components: { AgentSettingsDialog, CacheSettingsDialog, LocalMcpDialog, WorkspaceAdminDialog, RuntimeDiagnosticsDialog },
+  components: { RequestNotice, AgentSettingsDialog, CacheSettingsDialog, LocalMcpDialog, WorkspaceAdminDialog, RuntimeDiagnosticsDialog },
   props: { theme: { type: String, default: "light" } },
   emits: ["toggle-theme"],
   data() {
     return { me: null,   // 연결된 Jira 계정 표시용. 로컬 기능 접근 여부와 무관하다.
-      open: false, rev: "", pinned: "", tools: null, loggingIn: false,
+      open: false, rev: "", pinned: "", tools: null,
       guideMsg: "",     // '가이드 다시 보기' 를 누른 뒤의 짧은 확인 문구
       // 서비스별 독립 상태 — loading|ok|no|off|err. 각자 도착하는 대로 렌더된다.
-      services: SERVICES.map((name) => ({ name, status: "loading", detail: "", configured: null })),
+      services: SERVICES.map((name) => ({ name, status: "loading", detail: "", failure: null, configured: null })),
       taMs: typeaheadDelay(),          // 자동완성 대기(ms) — 검색·문서/티켓 링크·@멘션 공통
       bbEnabled: false, bbConfigured: false, bbBusy: false,   // Bitbucket 연동(저장됨, 기본 꺼짐)
       hotkey: "ctrl+alt+space", hkBusy: false,   // 빠른 열기 단축키(저장됨)
@@ -39,9 +41,15 @@ export default {
     };
   },
   computed: {
+    identityFailure() {
+      return this.me?.error ? responseFailure(this.me, this.me.status) : null;
+    },
+    agentFailure() {
+      return this.agentWhy ? userFacingFailure(this.agentWhy,
+        "AI 에이전트 연결 설정과 설치 상태를 확인해 주세요.", { service: "ai" }) : null;
+    },
     taPresets() { return TYPEAHEAD_PRESETS; },
     hotkeys() { return HOTKEYS; },
-    needsAuth() { return this.services.some((s) => s.status === "no" || s.status === "err"); },
   },
   mounted() {
     api.prefs().then((p) => { this.bbEnabled = !!p.bitbucketEnabled; this.bbConfigured = !!p.bitbucketConfigured;
@@ -124,21 +132,17 @@ export default {
             svc.configured = r.configured;
             svc.detail = r.detail || "";
             svc.status = r.configured === false ? "off" : (r.authenticated ? "ok" : "no");
+            svc.failure = svc.status === "no"
+              ? responseFailure({ ...r, error: r.detail || r.error, service: svc.name.toLowerCase() }, r.status || 401)
+              : null;
           })
-          // 사유를 그대로 남긴다 — '오류' 만 뜨면 다음에 또 무엇이 문제인지 못 짚는다.
-          .catch((e) => { svc.status = "err"; svc.detail = "확인 실패: " + ((e && e.message) || e); });
+          .catch((e) => { svc.status = "err"; svc.detail = ""; svc.failure = e; });
       }
     },
     _startPoll() { this._stopPoll(); this._poll = setInterval(() => { if (this.open) this.probeAll(); }, 4000); },
     _stopPoll() { if (this._poll) { clearInterval(this._poll); this._poll = null; } },
     stateLabel(s) {
       return { loading: "확인 중…", ok: "인증됨", no: "미인증", off: "미설정", err: "오류" }[s.status] || "";
-    },
-    async authenticate() {
-      // SSO 로그인 창을 띄운다. 이후 폴링이 서비스별로 실시간 갱신하므로 refresh 대기 불필요.
-      this.loggingIn = true;
-      try { await api.login(); } catch (e) { /* 취소 등 */ }
-      setTimeout(() => { this.loggingIn = false; this.probeAll(); }, 2500);
     },
   },
   template: `
@@ -155,22 +159,21 @@ export default {
         <div class="sm-h">SSO 인증</div>
         <!-- 실제 Jira에 연결된 계정. 확인 지연/실패가 로컬 설정을 막지 않는다. -->
         <div v-if="me" class="sm-who">
-          <template v-if="me.error">세션 확인 실패 — {{ me.error }}</template>
+          <RequestNotice v-if="me.error" :error="identityFailure" context="연결된 계정" service="jira" />
           <template v-else-if="!me.known">
-            <b>세션 미확인</b><span>아래 [인증하기] 로 SSO 로그인하세요</span>
+            <b>세션 미확인</b><span>아래에서 필요한 서비스에 로그인하세요</span>
           </template>
           <template v-else>
             <b>{{ me.id }}</b><span v-if="me.name"> · {{ me.name }}</span>
           </template>
         </div>
-        <div v-for="s in services" :key="s.name" class="sm-row" :title="s.detail">
+        <template v-for="s in services" :key="s.name"><div class="sm-row" :title="s.status === 'ok' ? s.detail : ''">
           <span class="sm-dot" :class="s.status"></span>
           <span class="sm-svc">{{ s.name }}</span>
           <span class="sm-state" :class="s.status">{{ stateLabel(s) }}</span>
         </div>
-        <button v-if="needsAuth" class="sm-btn primary" :disabled="loggingIn" @click="authenticate">
-          {{ loggingIn ? '인증 창 진행 중…' : '인증하기 (SSO 로그인)' }}
-        </button>
+        <RequestNotice :error="s.failure" :service="s.name.toLowerCase()" :context="s.name + ' 연결 확인'" :retry="probeAll" />
+        </template>
         <!-- Bitbucket 연동 — 켰을 때만 인증 순회·검색에 낀다(기본 꺼짐, 저장됨) -->
         <div class="sm-toggle-row bb-row">
           <span class="sm-tg-label">Bitbucket 연동
@@ -232,7 +235,8 @@ export default {
       <div class="sm-sec">
         <div class="sm-h">AI 에이전트</div>
         <button v-if="agentOn" class="sm-btn" @click="agentDlg = true; close()">설정 · 연결 테스트 →</button>
-        <div v-else class="sm-hint">{{ agentWhy || '아직 설치되지 않았습니다 — 앱을 다시 시작하세요.' }}</div>
+        <RequestNotice v-else-if="agentFailure" :error="agentFailure" service="ai" context="AI 에이전트" operation="write" />
+        <div v-else class="sm-hint">아직 설치되지 않았습니다 — 앱을 다시 시작하세요.</div>
       </div>
 
       <!-- 로컬 에이전트 연결 — 모든 사용자가 자기 PC의 연결을 관리한다. -->

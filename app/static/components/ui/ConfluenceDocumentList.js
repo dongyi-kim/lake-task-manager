@@ -1,7 +1,8 @@
 import ConfluenceTreeRow from './ConfluenceTreeRow.js';
+import RequestNotice from './RequestNotice.js';
 
 export default {
-  components: { ConfluenceTreeRow },
+  components: { ConfluenceTreeRow, RequestNotice },
   props: { title: String, rows: Array, expanded: Boolean, selectedId: String, emptyText: String,
     nodes: Map, favorites: Set, recents: Set, pending: Object, errors: Object },
   emits: ['toggle', 'open', 'expand', 'menu'],
@@ -39,8 +40,8 @@ export default {
       <template v-for="row in visibleRows" :key="row.key">
         <ConfluenceTreeRow :row="row" :selected-id="selectedId" :favorite="favorites?.has(row.id)" :recent="recents?.has(row.id)" :pending="pending?.[row.id]"
           @toggle="toggleRow" @open="$emit('open',$event)" @menu="(row,event)=>$emit('menu',row,event)" />
-        <p v-if="row.open && errors?.[row.id]" class="conf-saved-error" role="alert">하위 문서를 불러오지 못했습니다.
-          <button class="conf-more" @click="$emit('expand',row)">다시 시도</button></p>
+        <RequestNotice v-if="row.open && errors?.[row.id]" :error="errors[row.id]" service="confluence"
+          context="저장된 문서의 하위 목록" :retry="() => $emit('expand',row)" />
       </template>
     </div>
   </section>`,

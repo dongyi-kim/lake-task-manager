@@ -5,11 +5,14 @@
 // 너무 많이 쌓이면 오래된 것부터 정리한다.
 
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
+import { userFacingFailure } from '../../lib/requestFailure.js';
 
 let _seq = 0;
 
 export default {
   name: "ToastStack",
+  components: {RequestNotice},
   data() { return { toasts: [] }; },
   mounted() {
     window.addEventListener("lake-toast", this._onToast = (e) => this.add((e && e.detail) || {}));
@@ -20,7 +23,8 @@ export default {
       // 직접 여는 건 결국 사용자 몫이라, 받은 자리에서 바로 열게 한다.
       if (d.ok) this.add({ kind: "success", icon: "⬇", title: d.name || "다운로드 완료",
                            message: d.path, reveal: d.path, timeout: 9000 });
-      else this.add({ kind: "error", icon: "⚠", title: "다운로드 실패", message: d.error, timeout: 9000 });
+      else this.add({ kind: "error", icon: "⚠", title: "다운로드 실패", context:'파일 다운로드', message: d.error,
+        publicMessage:'파일을 다운로드하지 못했습니다. 연결 상태와 저장 위치를 확인해 주세요.' });
     });
     // 인증 성공 → 토스트. key 로 중복 방지(짧은 새 반복 발생 시 하나만).
     window.addEventListener("auth-ok", this._onAuth = () => {
@@ -36,17 +40,20 @@ export default {
   },
   methods: {
     add(t) {
-      if (!t || (!t.title && !t.message)) return;
+      if (!t || (!t.title && !t.message && !t.error)) return;
       // key 가 같은 알림이 이미 있으면 그걸 치우고 새로(중복 누적 방지)
       if (t.key) { const ex = this.toasts.find((x) => x.key === t.key); if (ex) this.dismiss(ex.id); }
       const id = ++_seq;
       const item = { id, kind: t.kind || "info", icon: t.icon || "", title: t.title || "",
                      message: t.message || "", key: t.key || null,
+                     failure: t.kind === 'error' ? userFacingFailure(t.error || {title:t.title,message:t.message},
+                       t.publicMessage || t.error?.publicMessage || '', {service:t.service || t.error?.service || 'app'}) : null,
+                     context: t.context || '작업 알림',
                      reveal: t.reveal || "", revealErr: "", _t: null };
       this.toasts.push(item);
       // 기본 표시시간 — 6초는 읽다가 사라진다는 말이 나왔다. 10초로 늘리고, 사라질 때도
       // 천천히 페이드아웃한다(아래 CSS .toast-leave-active).
-      const ms = t.timeout == null ? 10000 : t.timeout;
+      const ms = item.failure ? 0 : t.timeout == null ? 10000 : t.timeout;
       if (ms > 0) item._t = setTimeout(() => this.dismiss(id), ms);
       // 최대 5개만 — 넘치면 가장 오래된 것부터
       while (this.toasts.length > 5) this.dismiss(this.toasts[0].id);
@@ -68,11 +75,11 @@ export default {
           body: JSON.stringify({ path: t.reveal }) });
         this.dismiss(t.id);
       } catch (e) {
-        t.revealErr = (e && e.message) || "폴더를 열지 못했습니다.";
+        t.revealErr = e;
       }
     },
     pause(t) { clearTimeout(t._t); },
-    resume(t) { clearTimeout(t._t); t._t = setTimeout(() => this.dismiss(t.id), 4000); },
+    resume(t) { clearTimeout(t._t); if (!t.failure && !t.revealErr) t._t = setTimeout(() => this.dismiss(t.id), 4000); },
   },
   template: `
   <div class="toaststack">
@@ -81,11 +88,12 @@ export default {
            @mouseenter="pause(t)" @mouseleave="resume(t)" role="status">
         <span v-if="t.icon" class="toast-ic">{{ t.icon }}</span>
         <span class="toast-body">
-          <span class="toast-t">{{ t.title }}</span>
-          <span v-if="t.message" class="toast-m">{{ t.message }}</span>
+          <RequestNotice v-if="t.failure" :error="t.failure" :context="t.context" service="app" operation="write" />
+          <template v-else><span class="toast-t">{{ t.title }}</span>
+          <span v-if="t.message" class="toast-m">{{ t.message }}</span></template>
           <!-- 받은 파일 — 경로만 적어 두면 탐색기는 결국 사용자가 직접 열어야 한다. -->
           <button v-if="t.reveal" class="toast-act" @click="reveal(t)">📂 폴더 열기</button>
-          <span v-if="t.revealErr" class="toast-m err">{{ t.revealErr }}</span>
+          <RequestNotice :error="t.revealErr" context="다운로드 폴더 열기" service="app" operation="write" />
         </span>
         <button class="toast-x" @click="dismiss(t.id)" title="닫기" aria-label="닫기">×</button>
       </div>

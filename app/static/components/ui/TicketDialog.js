@@ -3,6 +3,7 @@
 // 코멘트 텍스트는 Vue 기본 이스케이프({{ }})로 안전 표시. Esc/백드롭/X 로 닫기.
 import { api } from "../../lib/api.js";
 import RequestNotice from './RequestNotice.js';
+import { responseFailure, userFacingFailure } from '../../lib/requestFailure.js';
 import { RequestPool } from "../../lib/requestPool.js";
 import { extOf } from "../../lib/filetype.js";
 import FieldEdit from "./FieldEdit.js";
@@ -71,7 +72,7 @@ export default {
                     updateBaseline: null, updateOpenedAt: 0, updatesReady: false,
                     pdesc: null, pdescOpen: false, pdescErr: "",
                     composing: false, composeCollapsed: false, composePreview: "", composeHasDraft: false,
-                    editingId: null, editInitial: "", editErr: "",
+                    editingId: null, editInitial: "", editErr: "", descActionErr: null,
                     cmtSort: "new",              // new=최신순(기본) | old=오래된순. 초 단위까지 비교.
                     // 링크 추가(관련 티켓/관련문서) · 파일 첨부(＋ 버튼 · 드래그앤드롭)
                     relPick: false, linkBusy: false, linkErr: "",
@@ -571,7 +572,8 @@ export default {
       const { ok, url } = await copyTicketLink(this.keyId);
       pushToast(ok
         ? { kind: "success", icon: "📋", title: "링크 복사됨", message: url, timeout: 4000 }
-        : { kind: "error", icon: "⚠", title: "복사 실패", message: url, timeout: 6000 });
+        : { kind: "error", icon: "⚠", title: "복사 실패", message: url, context:'티켓 링크 복사',
+            publicMessage:'티켓 링크를 복사하지 못했습니다. 브라우저의 클립보드 권한을 확인해 주세요.' });
     },
     /** 좌우 패널 접기/펴기 버튼을 **지금 보이는 스크롤 영역의 세로 중앙**에 둔다.
      *  본문(.tkt-body)이 스크롤 주체라 그 scrollTop+높이의 절반이 곧 화면 중앙(콘텐츠 좌표계). */
@@ -896,7 +898,7 @@ export default {
         this.docs = api.cached(base + '/documents') || [];
         this.pdesc = null; this.pdescOpen = false; this.pdescErr = "";
         this.composing = false; this.composeCollapsed = false; this.composePreview = ""; this.composeHasDraft = false;
-        this.editingId = null; this.editInitial = ""; this.editErr = "";
+        this.editingId = null; this.editInitial = ""; this.editErr = ""; this.descActionErr = null;
         this.kidTypes = []; this.adding = false; this.ncErr = ""; this.emeta = null;
       }
       // Permissions are a small independent request. A slow description or
@@ -1020,13 +1022,14 @@ export default {
           const f = files[i];
           this.upNow = { name: f.name, size: formatBytes(f.size), i: i + 1, n: files.length };
           try { await api.attachmentUpload(this.tk, f); }
-          catch (e) { failed.push(f.name + " (" + ((e && e.message) || e) + ")"); }
+          catch (e) { failed.push({fileName:f.name, error:e}); }
         }
       } finally {
         clearInterval(this._upTick); this._upTick = null;
         this.uploading = false; this.upNow = null; this.upElapsed = 0;
       }
-      this.upErr = failed.length ? "첨부 실패: " + failed.join(", ") : "";
+      this.upErr = failed.length ? userFacingFailure({failures:failed},
+        '일부 파일을 첨부하지 못했습니다. 완료된 첨부는 유지됩니다. 실패한 파일과 원인은 상세 정보에서 확인해 주세요.', {service:'jira',partial:true}) : '';
       await this.reloadAttachments();
     },
     /** 편집 가능 필드를 받아 둔다. 실패하면 아무것도 안 열린다 — 조용히 열어 주는 것보다
@@ -1056,7 +1059,7 @@ export default {
       const key = this.keyId, editId = this._sumEditId;
       const current = () => this.keyId === key && this._sumEditId === editId;
       const s = (this.sumDraft || "").trim();
-      if (!s) { this.sumErr = "제목을 입력하세요."; return; }
+      if (!s) { this.sumErr = userFacingFailure(null, '제목을 입력하세요.', {service:'jira',kind:'validation'}); return; }
       if (this.v && s === this.v.summary) { this.sumEdit = false; return; }   // 변경 없음
       this.sumBusy = true; this.sumErr = "";
       try {
@@ -1285,6 +1288,9 @@ export default {
       // ── 체크박스 토글 ── 본문/코멘트의 렌더된 체크박스를 누르면 원본의 그 체크박스를 뒤집어 저장.
       const cb = e.target.closest && e.target.closest("input.tkt-cb");
       if (cb) {
+        const ticket = this.tk;
+        const showError = error => { if (this.tk !== ticket) return; if (comment) this.editErr = error; else this.descActionErr = error; };
+        showError(null);
         // 본인 코멘트이거나 이 이슈를 **뭐라도 고칠 수 있으면**(editmeta 에 편집 필드 존재) 토글 시도.
         // 최종 판정은 서버 — 권한 없으면 저장이 실패해 원복된다. (mayEdit 은 computed=값)
         const editable = (comment && this.canEdit(comment)) || this.mayEdit || !this.emeta;
@@ -1301,10 +1307,10 @@ export default {
         const body = comment
           ? { target: "comment", commentId: String(comment.id), id, index, checked: want }
           : { target: "description", id, index, checked: want };
-        api.toggleCheckbox(this.tk, body).then((r) => {
+        api.toggleCheckbox(ticket, body).then((r) => {
           if (r && r.ok) { cb.defaultChecked = want; if (want) cb.setAttribute("checked", ""); else cb.removeAttribute("checked"); }
-          else { cb.checked = !want; this.editErr = (r && r.error) || "체크박스 저장 실패"; }
-        }).catch((err) => { cb.checked = !want; this.editErr = "체크박스 저장 실패: " + ((err && err.message) || err); })
+          else { cb.checked = !want; showError(responseFailure(r, r?.status || 400)); }
+        }).catch((err) => { cb.checked = !want; showError(err); })
           .finally(() => { delete cb.dataset.cbBusy; });
         return;
       }
@@ -1783,6 +1789,7 @@ export default {
             최신 설명을 불러오는 중… <button class="cmt-ed-btn ghost" @click="cancelDescEdit">취소</button>
           </div>
           <RequestNotice v-else-if="descErr && !descEdit" :error="descErr" context="설명 편집 준비" :retry="startDescEdit" />
+          <RequestNotice :error="descActionErr" context="체크 항목 저장" operation="write" />
           <div v-if="descEdit" class="tkt-desc-edit">
             <div class="tkt-sec-t">설명 편집</div>
             <!-- 편집을 시작한 뒤 **남이 본문을 바꿨다.** 자동으로 합치지 않는다 — 두 글을 기계가

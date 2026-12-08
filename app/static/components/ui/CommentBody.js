@@ -1,10 +1,13 @@
 import { api, commentBodyPath } from '../../lib/api.js';
 import { commentVersionAt } from '../../lib/ticketUpdates.js';
+import RequestNotice from './RequestNotice.js';
+import { userFacingFailure } from '../../lib/requestFailure.js';
 
 // Large bodies are read inside LTM. Viewport rendering and the shared bounded
 // cache keep offscreen discussions from retaining unlimited DOM or body copies.
 export default {
   name: 'CommentBody',
+  components: {RequestNotice},
   props: { ticketKey: String, comment: Object, alreadyRead: Boolean, readThrough: Number },
   emits: ['loaded', 'content-click'],
   data() { return { html: this.comment.bodyTooLarge ? null : this.comment.html || '',
@@ -19,7 +22,7 @@ export default {
     this._cacheUpdate = event => {
       const detail = event.detail;
       if (!this.comment.bodyTooLarge || !this.visible || detail?.path !== commentBodyPath(this.ticketKey, this.comment)) return;
-      if (detail.removed) { this.html = null; this.error = '댓글 본문을 다시 확인해 주세요.'; }
+      if (detail.removed) { this.html = null; this.error = userFacingFailure(null, '댓글 본문을 다시 확인해 주세요.', {service:'jira'}); }
       else if (String(detail.value?.id) === String(this.comment.id) && typeof detail.value?.html === 'string'
           && detail.value.complete !== false) {
         this.adopt(detail.value);
@@ -62,6 +65,7 @@ export default {
       });
     },
     adopt(row) {
+      this.error = '';
       this.resolvedVersion = commentVersionAt(row);
       this.receipt = { id: String(row.id), version: this.resolvedVersion,
         fetchedAt: row.fetchedAt, complete: row.complete !== false };
@@ -102,7 +106,7 @@ export default {
         this.adopt(row);
       } catch (error) {
         if (!controller.signal.aborted && this._request === controller) {
-          this.error = error.message;
+          this.error = error;
           if (error.retryable || !error.status || error.status >= 500) {
             this._retry = setTimeout(() => { if (this.visible) this.load(); }, 5000);
           }
@@ -112,9 +116,7 @@ export default {
   },
   template: `<div class="tkt-cmt-b tkt-desc" :style="height ? {minHeight: height + 'px'} : null"
                  @click="$emit('content-click', $event)">
-    <div v-if="error" class="tkt-cmt-err"><span>{{ error }}</span>
-      <button type="button" class="tkt-cmt-act" @click.stop="load">다시 불러오기</button>
-    </div>
+    <RequestNotice v-if="error" :error="error" service="jira" context="댓글 본문" :retry="load" :busy="loading" />
     <div v-else-if="html === null" class="muted" role="status">댓글 불러오는 중…</div>
     <template v-else>
       <div ref="content" :id="bodyId" class="cmt-body-html" :class="{folded: foldable && !expanded}" v-html="html"></div>

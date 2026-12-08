@@ -11,6 +11,7 @@ import { editorDraftMethods } from "../editor/editorDraft.js";
 import { editorSubmissionMethods } from "../editor/editorSubmission.js";
 import { api } from "../../lib/api.js";
 import RequestNotice from './RequestNotice.js';
+import { responseFailure, userFacingFailure } from "../../lib/requestFailure.js";
 import LinkPicker from "./LinkPicker.js";
 import MarkdownTableDialog from "./MarkdownTableDialog.js";
 import ConfluenceMacroDialog from "./ConfluenceMacroDialog.js";
@@ -90,7 +91,7 @@ export default {
     autoNumberHeadings() { if (this._ed) this._ed.view.dispatch(this._ed.state.tr.setMeta("headingNumbering", true)); },
   },
   data() { return { ready: false, loadErr: "", busy: false, err: "", tick: 0, languages: [], confMacroDialog: null,
-                    maximized: false, restored: false, draftError: "", draftConflict: false,
+                    maximized: false, restored: false, draftError: "", draftFailure: null, draftConflict: false,
                     submitMutationId: "", pendingSubmitHtml: "",
                     // 인라인 모드에서 사용자가 끌어 정한 본문 높이(px). null = 기본값.
                     // 최대화 모드에는 안 쓴다 — 거기선 창이 높이를 정한다.
@@ -117,7 +118,10 @@ export default {
     jiraBase();                       // 앱 URL(/browse/KEY)→실 Jira 주소 변환용. 미리 받아 둔다.
     let T;
     try { T = await loadTiptap(); this._T = T; }
-    catch (e) { this.loadErr = "에디터를 불러오지 못했습니다(네트워크/CDN 차단). 잠시 후 다시 시도."; return; }
+    catch (e) {
+      this.loadErr = userFacingFailure(e, "에디터를 불러오지 못했습니다. 네트워크를 확인한 뒤 에디터를 닫고 다시 열어 주세요.", {kind:'network'});
+      return;
+    }
     if (this._dead) return;
     ensureHljsTheme(document.documentElement.getAttribute("data-theme") === "dark");   // 구문강조 색 CSS
     this.languages = T.languages || [];
@@ -303,7 +307,7 @@ export default {
       const target = this.confMacroDialog, type = macroNodeType(name);
       if (target.position !== null) {
         const current = this._ed.state.doc.nodeAt(target.position);
-        if (current !== this._confMacroNode) { this.err = "매크로 위치가 변경되었습니다. 설정을 다시 열어 주세요."; this.confMacroDialog = null; return; }
+        if (current !== this._confMacroNode) { this.err = userFacingFailure(null, '매크로 위치가 변경되었습니다. 설정을 다시 열어 주세요.', {kind:'validation'}); this.confMacroDialog = null; return; }
         this._ed.view.dispatch(this._ed.state.tr.setNodeMarkup(target.position, undefined, { macro: name, config }));
       } else {
         const content = type === "confluenceBlock" ? [{ type: "paragraph" }] : undefined;
@@ -427,7 +431,7 @@ export default {
         // 예전엔 조용히 return 했다 — 사용자에겐 "골랐는데 아무 일도 안 일어남" 으로만 보이고,
         // 우리도 무엇이 없었는지 알 수 없었다. 주소가 없으면 그 사실을 말한다.
         pushToast({ kind: "error", title: "링크를 넣지 못했습니다",
-                    message: "고른 항목에 주소가 없습니다. 다시 검색해 주세요.", timeout: 7000 });
+                    context:'링크 삽입', publicMessage: "고른 항목에 주소가 없습니다. 다시 검색해 주세요." });
         return;
       }
       const title = key ? (key + " " + (it.title || "")).trim() : (it.title || href);
@@ -461,14 +465,18 @@ export default {
       }
       // 열 때마다 확인한다 — 설정 창에서 키를 막 넣고 돌아온 직후에도 맞아야 한다.
       agentApi.status()
-        .then((s) => { this.aiReady = !!(s && s.llmReady); this.aiWhy = (s && s.llmReason) || ""; })
-        .catch(() => { this.aiReady = false; this.aiWhy = "에이전트 상태를 확인하지 못했습니다."; });
+        .then((s) => {
+          this.aiReady = !!(s && s.llmReady);
+          this.aiWhy = this.aiReady ? null : userFacingFailure(s,
+            "AI 연결 설정에서 인증 정보와 모델을 확인해 주세요.", { service: "ai" });
+        })
+        .catch((error) => { this.aiReady = false; this.aiWhy = error; });
       this.$nextTick(() => this.$refs.aiInput && this.$refs.aiInput.focus());
     },
     async runAi() {
       const prompt = (this.aiPrompt || "").trim();
       const seed = this.aiSeed ? this.htmlNow() : "";
-      if (!prompt && !seed) { this.aiErr = "무엇을 써 드릴지 적어 주세요."; return; }
+      if (!prompt && !seed) { this.aiErr = userFacingFailure(null, "무엇을 써 드릴지 적어 주세요.", { service: "ai", kind: "validation" }); return; }
       this.aiBusy = true; this.aiErr = ""; this.aiNote = "";
       // 생성이 도는 동안 ① 에디터를 잠가 사용자가 쓴 글과 섞이지 않게 하고
       // ② 창이 닫혀 결과가 통째로 사라지지 않게 막는다. **푸는 것은 finally 가 맡는다** —
@@ -484,7 +492,7 @@ export default {
           // 모호 신호(needsInfo)는 오류가 아니라 **보완 요청**이다 — 팝업을 유지한 채
           // 무엇을 더 적으면 되는지 보여 준다(피드백 루프, 사용자 요청).
           if (r && r.needsInfo) { this.aiErr = ""; this.aiAsk = r.error || ""; }
-          else { this.aiAsk = ""; this.aiErr = (r && r.error) || "생성에 실패했습니다."; }
+          else { this.aiAsk = ""; this.aiErr = responseFailure(r, r?.status, "생성에 실패했습니다."); }
           return;
         }
         // 한 트랜잭션으로 넣는다 — Ctrl+Z 한 번에 통째로 되돌아가야 사용자가 부담 없이 쓴다.
@@ -497,7 +505,7 @@ export default {
         this.aiOpen = false; this.aiPrompt = "";
         if (r.note) pushToast(r.note, "warn");
       } catch (e) {
-        this.aiErr = String((e && e.message) || e || "생성에 실패했습니다.");
+        this.aiErr = e;
       } finally {
         this.aiBusy = false;
         try { if (this._ed) this._ed.setEditable(true); } catch (_) { /* noop */ }
@@ -708,7 +716,7 @@ export default {
       }
       const text = (this._ed.getText() || "").trim();
       if (!hasEditorContent(html)) {
-        if (!this.allowEmpty) { this.err = "내용을 입력하세요."; return; }
+        if (!this.allowEmpty) { this.err = userFacingFailure(null, '내용을 입력하세요.', {kind:'validation'}); return; }
         html = "";
       }
       if (this.submitAdapter) return this.submitWithAdapter(html, jiraOrigin);
@@ -766,10 +774,7 @@ export default {
         // 올릴 게 파일뿐이었는데 전부 실패 — 저장할 본문이 없다. 알리고 끝낸다(_pending 은 남겨
         // 사용자가 다시 [등록]으로 재시도할 수 있게). text 는 사용자가 친 글자(파일 참조 제거와 무관).
         if (!text && uploaded.length === 0 && failed.length) {
-          pushToast({ kind: "error", icon: "⚠", title: "파일 업로드 실패",
-                      message: failed.join(", ") + " — 모두 실패해 저장하지 않았습니다. 다시 시도해 주세요.",
-                      timeout: 9000 });
-          this.err = "파일 업로드에 모두 실패했습니다: " + failed.join(", ");
+          this.err = userFacingFailure(failed, '첨부 파일을 업로드하지 못해 본문을 저장하지 않았습니다. 연결 상태와 상세 정보를 확인한 뒤 다시 진행해 주세요.', {service:'jira'});
           return;                                                 // finally 가 busy=false
         }
         // 새 댓글만 논리 요청 id를 유지한다. 서버 응답이 유실되어도 같은 id로 재시도하면 Jira를
@@ -787,10 +792,10 @@ export default {
         // 본문 저장까지 성공한 뒤에야 '일부 파일 실패'를 알린다 — 본문은 확실히 저장됐고, 어떤
         // 파일이 빠졌는지 우하단 알림으로 분명히 남긴다(다이얼로그가 닫혀도 보이도록 토스트로).
         if (failed.length) {
+          const failure = userFacingFailure(failed, '본문은 저장되었지만 일부 첨부 파일을 업로드하지 못했습니다. 저장된 본문을 확인하고 실패한 첨부만 다시 처리해 주세요.', {service:'jira',partial:true});
           pushToast({ kind: "error", icon: "⚠", title: "파일 업로드 실패",
-                      message: failed.join(", ") + " — 본문은 저장했습니다. 파일은 다시 첨부해 주세요.",
-                      timeout: 9000 });
-          this.err = "파일 업로드 실패: " + failed.join(", ") + " (본문은 저장됨)";
+                      context:'첨부 파일 업로드', error:failure });
+          this.err = failure;
         }
         this.$emit("submitted");
       } catch (e) {

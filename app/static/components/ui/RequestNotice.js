@@ -41,7 +41,7 @@ export default {
       const text = this.failure?.technical || '';
       return text.length > 4000 ? text.slice(0, 4000) + '\n… 전체 내용은 상세 정보 복사로 확인할 수 있습니다.' : text;
     },
-    serviceLabel() { return { jira: 'Jira', confluence: 'Confluence', app: '앱' }[this.failure?.service] || '서비스'; },
+    serviceLabel() { return { jira: 'Jira', confluence: 'Confluence', bitbucket: 'Bitbucket', ai: 'AI 서비스', app: '앱' }[this.failure?.service] || '서비스'; },
     progressText() { return this.actionKind === 'check' ? '처리 결과를 확인하고 있습니다…' : '요청한 내용을 다시 불러오고 있습니다…'; },
   },
   watch: {

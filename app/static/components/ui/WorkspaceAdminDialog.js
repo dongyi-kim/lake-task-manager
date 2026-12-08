@@ -1,7 +1,9 @@
 import { api } from "../../lib/api.js";
 import RequestNotice from "./RequestNotice.js";
+import { userFacingFailure } from '../../lib/requestFailure.js';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
+const inputError = message => userFacingFailure(null, message, {kind:'validation'});
 
 export default {
   name: "WorkspaceAdminDialog",
@@ -75,21 +77,21 @@ export default {
       const people = {};
       for (const row of this.people) {
         const module = row.module.trim();
-        if (!module) throw new Error("모듈 이름을 입력하세요.");
-        if (Object.hasOwn(people, module)) throw new Error("같은 모듈을 중복 등록할 수 없습니다: " + module);
+        if (!module) throw inputError("모듈 이름을 입력하세요.");
+        if (Object.hasOwn(people, module)) throw inputError("같은 모듈을 중복 등록할 수 없습니다: " + module);
         people[module] = row.ids.split(/\r?\n/).map((id) => id.trim()).filter(Boolean);
       }
       return people;
     },
     tasksPayload() {
       for (const task of this.tasks) {
-        if (task.start >= task.end) throw new Error("시작일은 종료일보다 앞서야 합니다: " + task.name);
-        if (!task.epics.length) throw new Error("각 WBS Task에 Epic을 하나 이상 연결하세요.");
+        if (task.start >= task.end) throw inputError("시작일은 종료일보다 앞서야 합니다: " + task.name);
+        if (!task.epics.length) throw inputError("각 WBS Task에 Epic을 하나 이상 연결하세요.");
         if (new Set(task.epics.map((epic) => epic.key.toUpperCase())).size !== task.epics.length) {
-          throw new Error("같은 Task에 Epic을 중복 연결할 수 없습니다: " + task.name);
+          throw inputError("같은 Task에 Epic을 중복 연결할 수 없습니다: " + task.name);
         }
         if (task.epics.reduce((sum, epic) => sum + Number(epic.weight), 0) <= 0) {
-          throw new Error("Epic 가중치 합은 0보다 커야 합니다: " + task.name);
+          throw inputError("Epic 가중치 합은 0보다 커야 합니다: " + task.name);
         }
       }
       return clone(this.tasks);
@@ -114,7 +116,7 @@ export default {
         }
       } catch (error) {
         if (this._alive && request === this._request) {
-          if (!this.busy) this.error = error.message || "입력한 내용을 확인해 주세요.";
+          if (!this.busy) this.requestError = userFacingFailure(error, error.publicMessage || '입력한 구성의 형식을 확인해 주세요.', {kind:'validation'});
           else this.requestError = error;
         }
       } finally {

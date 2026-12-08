@@ -1,5 +1,7 @@
 import { api } from "../../../lib/api.js";
 import { newMutationId } from "../../../lib/mutationId.js";
+import RequestNotice from '../../ui/RequestNotice.js';
+import { userFacingFailure } from '../../../lib/requestFailure.js';
 
 const BASE = "/api/dev/hierarchy-test";
 const STATUS = { running: "실행 중", passed: "통과", blocked: "추가 확인 필요", failed: "실패",
@@ -11,8 +13,9 @@ const ROLES = { create_parent_a: "부모 A", create_parent_b: "부모 B", create
 
 export default {
   name: "HierarchyProbe",
+  components: {RequestNotice},
   data() { return { options: null, optionError: "", taskType: "", subtaskType: "", pending: null,
-    report: null, busy: false, checking: false, uncertain: false, message: "", copied: "", copyText: "",
+    report: null, busy: false, checking: false, uncertain: false, message: "", requestError: null, copied: "", copyText: "",
     pollTimer: null, pollFailures: 0, requestVersion: 0, disposed: false }; },
   computed: {
     storageKey() { return this.options ? "ltm:hierarchy-probe:" + location.origin + ":" + this.options.scope : ""; },
@@ -40,7 +43,7 @@ export default {
           this.uncertain = true;
           await this.refresh();
         } else this.pending = null;
-      } catch (error) { if (!this.disposed) this.optionError = error.message || String(error); }
+      } catch (error) { if (!this.disposed) this.optionError = error; }
     },
     schedule() {
       clearTimeout(this.pollTimer);
@@ -51,7 +54,7 @@ export default {
       if (this.disposed) return;
       if (report.runId !== this.pending?.runId || report.scope !== this.options.scope)
         throw new Error("실행 범위가 달라 결과를 표시할 수 없습니다. 같은 계정과 Jira 연결인지 확인하세요.");
-      this.report = report; this.uncertain = false; this.message = ""; this.pollFailures = 0;
+      this.report = report; this.uncertain = false; this.message = ""; this.requestError = null; this.pollFailures = 0;
       this.schedule();
     },
     async refresh() {
@@ -65,7 +68,7 @@ export default {
       catch (error) {
         if (this.disposed || version !== this.requestVersion) return;
         this.uncertain = true;
-        this.message = "실행 상태를 확인하지 못했습니다. 새 테스트를 만들지 않고 같은 실행을 확인합니다. " + (error.message || error);
+        this.requestError = userFacingFailure(error, '실행 상태를 확인하지 못했습니다. 새 테스트를 만들지 않고 같은 실행을 확인합니다.', {uncertain:true,service:'jira'});
         if (++this.pollFailures <= 3) this.schedule();
       } finally { this.checking = false; }
     },
@@ -90,7 +93,7 @@ export default {
         headers: { "Content-Type": "application/json" }, body: JSON.stringify(this.pending) })); }
       catch (error) {
         if (!this.disposed) {
-          this.message = "요청 결과를 확인하지 못했습니다. 같은 실행 ID를 유지합니다. " + (error.message || error);
+          this.requestError = userFacingFailure(error, '요청 결과를 확인하지 못했습니다. 같은 실행 ID를 유지합니다.', {uncertain:true,service:'jira'});
           await this.refresh();
         }
       } finally { this.busy = false; }
@@ -141,8 +144,7 @@ export default {
         <strong>테스트 티켓은 결과 확인을 위해 남습니다.</strong></p>
       <p class="hp-flow">Task → SubTask → 다른 부모로 이동 → Task</p>
       <p v-if="options?.environment === 'mock'" class="hp-hint">Mock 환경에서는 실제 Jira 웹 폼이 지원되지 않아 해당 단계에서 중단될 수 있습니다.</p>
-      <div v-if="optionError" class="hp-error" role="alert">{{ optionError }}
-        <button class="dt-open" @click="loadOptions">설정 다시 조회</button></div>
+      <RequestNotice v-if="optionError" :error="optionError" service="jira" context="테스트 설정 조회" :retry="loadOptions" />
       <p v-else-if="!options" class="hp-hint">연결 환경과 티켓 타입을 확인하는 중…</p>
       <div v-else class="hp-controls">
         <label>Task 타입<select v-model="taskType" :disabled="!!pending || busy">
@@ -157,16 +159,17 @@ export default {
         <button v-if="canNew" class="dt-open" @click="newRun">새 테스트 준비</button>
       </div>
       <p v-if="pending" class="hp-run-id">실행 ID: {{ pending.runId }}</p>
+      <RequestNotice :error="requestError" service="jira" context="계층 변경 테스트" operation="write" :check="refresh" />
       <div v-if="message" class="hp-error" role="status">{{ message }}
         <button class="dt-open" :disabled="checking || busy" @click="refresh">상태 다시 확인</button></div>
       <div v-if="report" class="hp-report" aria-live="polite">
         <div class="hp-report-head"><strong :class="'hp-' + report.status">{{ label(report.status) }}</strong>
           <button class="dt-open" @click="copyReport">결과 복사</button></div>
-        <p v-if="report.error" class="hp-error">{{ report.error.message }}</p>
+        <RequestNotice :error="report.error" service="jira" context="테스트 결과" operation="write" />
         <p v-if="report.detailsOmitted" class="hp-hint">{{ report.detailMessage }}</p>
         <ol class="hp-steps"><li v-for="(step, index) in report.steps" :key="index">
           <span>{{ stepName(step.name) }}</span><span :class="'hp-' + step.status">{{ label(step.status) }}</span>
-          <small v-if="step.key">{{ step.key }}</small><p v-if="step.error" class="hp-error">{{ step.error.message }}</p>
+          <small v-if="step.key">{{ step.key }}</small><RequestNotice :error="step.error" service="jira" :context="stepName(step.name)" operation="write" />
           <p v-if="formDiagnostic(step.error)" class="hp-hint">{{ formDiagnostic(step.error) }}
             <span v-if="report.environment === 'mock' && step.error.formDiagnostic.httpStatus === 404"> · Mock에 변환 웹 화면이 구현되어 있지 않습니다.</span></p>
           <details v-if="step.inputs?.length || step.changes?.length"><summary>필요한 입력·변경 확인</summary>

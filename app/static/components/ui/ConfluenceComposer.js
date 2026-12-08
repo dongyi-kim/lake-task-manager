@@ -1,4 +1,6 @@
 import CommentEditor from "./CommentEditor.js";
+import RequestNotice from './RequestNotice.js';
+import { userFacingFailure } from '../../lib/requestFailure.js';
 import { api } from "../../lib/api.js";
 import { saveDraft, loadDraft, clearDraft } from "../../lib/draft.js";
 import { newMutationId } from "../../lib/mutationId.js";
@@ -7,7 +9,7 @@ import { confluenceEditorHtml } from "../../lib/confluenceMacroStorage.js";
 
 export default {
   name: "ConfluenceComposer",
-  components: { CommentEditor },
+  components: { CommentEditor, RequestNotice },
   props: { base: String, spaces: Array, space: String, parent: Object, editingPage: Object, parentDraft: Boolean, tocVisible: Boolean },
   emits: ["close", "created", "outline", "toggle-toc"],
   data() { return { ready: false, busy: false, error: "", progress: "", restored: false,
@@ -21,7 +23,7 @@ export default {
     parentAvailable() { return this.form.parent && this.form.parent.space === this.form.space; },
     parentChoices() { return [...new Map([...this.knownParents, this.parent].filter(item => item && item.space === this.form.space).map(item => [item.id, item])).values()]; },
   },
-  watch: { form: { deep: true, handler() { if (this.ready) this.persist().catch(error => { this.error = "초안 저장 실패: " + error.message; }); } } },
+  watch: { form: { deep: true, handler() { if (this.ready) this.persist().catch(error => { this.error = userFacingFailure(error, '초안을 저장하지 못했습니다. 현재 입력을 유지하고 브라우저 저장 공간을 확인해 주세요.'); }); } } },
   async mounted() {
     try {
       this.initialHtml = this.editingPage ? confluenceEditorHtml(this.editingPage.storage,this.editingPage.id,this.base) : "";
@@ -35,7 +37,7 @@ export default {
       // Bind the body draft to its original revision before the editor can save content.
       await this.persist();
       this.ready = true;
-    } catch (error) { this.error = "초안 복원 실패: " + error.message; }
+    } catch (error) { this.error = userFacingFailure(error, '저장된 초안을 복원하지 못했습니다. 브라우저 저장 공간을 확인해 주세요.'); }
   },
   methods: {
     jumpToHeading(id) { this.$refs.editor?.jumpToHeading(id); },
@@ -57,7 +59,7 @@ export default {
         await this.$refs.editor.finishSubmission();
         if (this.editingPage) { await clearDraft(this.formKey); this.$emit('close'); return; }
         this.draftId = draftId; this.runHistory = history; this.run = null; this.form = form; this.error = ""; this.progress = "";
-      } catch (error) { this.error = "발행 기록 정리 실패: " + error.message; }
+      } catch (error) { this.error = userFacingFailure(error, '발행 기록을 정리하지 못했습니다. 완료된 발행을 다시 제출하지 말고 기록을 확인해 주세요.'); }
     },
     noop() {},
     async close() {
@@ -66,18 +68,18 @@ export default {
         if (this.$refs.editor && await this.$refs.editor.flushDraft() === false) return;
         if (this.ready) await this.persist();
         this.$emit("close");
-      } catch (error) { this.error = "초안 저장 실패: " + error.message; }
+      } catch (error) { this.error = userFacingFailure(error, '초안을 저장하지 못했습니다. 현재 입력을 유지하고 브라우저 저장 공간을 확인해 주세요.'); }
     },
     async discard() {
       if (this.locked) return;
       try {
         if (this.$refs.editor && await this.$refs.editor.discardDraft() === false) return;
         await clearDraft(this.formKey); this.$emit("close");
-      } catch (error) { this.error = "초안 삭제 실패: " + error.message; }
+      } catch (error) { this.error = userFacingFailure(error, '초안 삭제를 확인하지 못했습니다. 저장 공간을 확인한 뒤 다시 진행해 주세요.'); }
     },
     async publish() {
       if (this.busy || !this.ready || this.revisionConflict) return;
-      if (!this.form.title.trim() || !this.form.space) { this.error = "Space와 문서 제목을 입력하세요."; return; }
+      if (!this.form.title.trim() || !this.form.space) { this.error = userFacingFailure(null, 'Space와 문서 제목을 입력하세요.', {kind:'validation'}); return; }
       this.error = "";
       await this.$refs.editor.submit();
     },
@@ -136,7 +138,7 @@ export default {
     async submitted() {
       const id = this.run?.page?.id;
       try { await clearDraft(this.formKey); }
-      catch (error) { this.error = "발행은 완료했지만 초안 정리를 확인하지 못했습니다: " + error.message; return; }
+      catch (error) { this.error = userFacingFailure(error, '문서 발행은 완료했습니다. 초안 정리를 확인하지 못했으므로 같은 문서를 새로 발행하지 말고 기존 발행 기록을 확인해 주세요.'); return; }
       this.$emit("created", id);
     },
   },
@@ -147,7 +149,7 @@ export default {
           <button class="btn" @click="$emit('toggle-toc')" :aria-expanded="tocVisible" aria-controls="conf-document-toc">목차</button>
           <button class="btn primary" :disabled="busy || !ready || revisionConflict" @click="publish">{{ busy ? '발행 중…' : run?.completed ? '발행한 문서 보기' : run ? '발행 이어서 하기' : '발행' }}</button></div></header>
       <p v-if="revisionConflict" class="conf-error" role="alert">초안 작성 이후 서버 문서가 변경되었습니다. 초안은 보관 중이며 자동으로 덮어쓰지 않습니다. 원문과 비교한 뒤 초안을 삭제하고 최신 문서에서 다시 수정해 주세요. <a :href="base + '/pages/viewpage.action?pageId=' + editingPage.id" target="_blank" rel="noopener noreferrer">최신 원문 확인</a></p>
-      <p v-if="error" class="conf-error" role="alert">{{ error }}</p>
+      <RequestNotice :error="error" service="app" context="문서 초안" operation="write" />
       <p v-if="!ready && !error" class="conf-muted" role="status">초안 확인 중…</p>
       <div v-if="ready" class="conf-compose-scroll">
         <fieldset class="conf-compose-fields" :disabled="locked">

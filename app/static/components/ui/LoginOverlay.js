@@ -2,11 +2,12 @@
 // health and partial-result failures silently renew first, and only an explicit click opens SSO.
 import { api } from "../../lib/api.js";
 import StatusBanner from './StatusBanner.js';
+import { requestFailure } from '../../lib/requestFailure.js';
 export default {
   name: "LoginOverlay",
   components: { StatusBanner },
   props: { ready: Boolean },
-  data() { return { show: false, busy: false, msg: "",
+  data() { return { show: false, busy: false, msg: "", loginError: null,
                     service: 'jira', pendingServices: [], jiraNeedsLogin: false,
                     manualRetryRequired: false,
                     prog: 0, phase: "auto" }; },   // prog 0~100(자동로그인 타임아웃 진행바), phase: auto|manual
@@ -37,7 +38,7 @@ export default {
     this._onAuthOk = () => {
       this.jiraNeedsLogin = false;
       if (this.service !== 'jira') return;
-      this.show = false; this.msg = ""; this.busy = false;
+      this.show = false; this.msg = ""; this.busy = false; this.loginError = null;
       this._loginSequence = (this._loginSequence || 0) + 1;
       this._attemptId = null; this.manualRetryRequired = false;
       this._stopProg();                              // 진행바 정지·리셋
@@ -54,6 +55,7 @@ export default {
       if (h?.needLogin) this.kick();
     }).catch(() => {});
   },
+  computed: { loginDetails() { return requestFailure(this.loginError, {service:this.service,operation:'write'})?.technical || ''; } },
   methods: {
     async kick() {
       if (this._silentChecking || this.manualRetryRequired) return;
@@ -65,6 +67,7 @@ export default {
     async doLogin() {
       if (this.busy) return;
       this.show = true;
+      this.loginError = null;
       this.manualRetryRequired = false; this._attemptId = null;
       const sequence = this._loginSequence = (this._loginSequence || 0) + 1;
       // 앱 창 모드의 로그인은 **이 창을 Jira 로 보냈다가** 앱으로 되돌린다. 그때 주소가 초기값이라
@@ -99,7 +102,8 @@ export default {
         this._loginFailed();
       } catch (e) {
         if (sequence !== this._loginSequence) return;
-        this._loginFailed("로그인 실패: " + e.message);
+        this.loginError = e;
+        this._loginFailed('로그인 요청을 완료하지 못했습니다. 현재 화면을 유지한 채 연결 상태를 확인하고 다시 시도해 주세요.');
       }
     },
     _loginFailed(message = "로그인이 완료되지 않았습니다(시간 초과/취소). 다시 시도하세요.") {
@@ -117,7 +121,7 @@ export default {
       }
     },
     serviceAuthenticated() {
-      this.show = false; this.busy = false; this.msg = ''; this._stopProg();
+      this.show = false; this.busy = false; this.msg = ''; this.loginError = null; this._stopProg();
       window.dispatchEvent(new CustomEvent('service-auth-ok', {detail: {service: this.service}}));
       this.nextServiceLogin();
     },
@@ -168,6 +172,7 @@ export default {
     <div v-if="show" class="stbanner authenticating login-notice" role="status">
         <span class="stb-dot"></span><b>{{ {jira:'Jira',confluence:'Confluence',bitbucket:'Bitbucket'}[service] }} 연결</b>
         <span class="stb-hint">{{ msg || '연결을 복구하려면 로그인해 주세요. 현재 화면과 작성 중인 내용은 유지됩니다.' }}</span>
+        <details v-if="loginDetails" class="request-notice-details"><summary>로그인 오류 상세</summary><pre>{{ loginDetails }}</pre></details>
         <span v-if="pendingServices.length" class="stb-hint">다른 서비스의 로그인 요청 {{ pendingServices.length }}건이 대기 중입니다.</span>
         <template v-if="busy">
           <div class="login-prog" :class="{ manual: phase === 'manual' }"><i :style="{ width: prog + '%' }"></i></div>

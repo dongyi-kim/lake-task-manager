@@ -241,7 +241,7 @@ export default {
       </div>
     </div>
 
-    <div v-if="formDraftError" class="tkt-cmt-err" role="alert">{{ formDraftError }}<button @click="restoreFormDraft">다시 시도</button></div>
+    <RequestNotice :error="formDraftFailure || formDraftError" service="app" context="초안 보존" :retry="restoreFormDraft" />
     <div v-if="createdKey" class="nk-hint">{{ createdKey }} 생성됨 · 남은 설명과 첨부를 저장합니다.</div>
     <div v-if="formDraftRestored" class="nk-hint">작성 중이던 초안을 복원했습니다.</div>
     <RequestNotice :error="err" operation="write" context="Epic 생성" :busy="busy" />

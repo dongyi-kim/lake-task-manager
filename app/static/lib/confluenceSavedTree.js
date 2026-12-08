@@ -51,7 +51,7 @@ export default {
         }
       } catch (error) {
         if (!current()) return;
-        this.savedTreeErrors[row.id] = true;
+        this.savedTreeErrors[row.id] = error;
         if ([403,404].includes(error.status)) {
           versions.set(id, (versions.get(id) || 0) + 1);
           this.savedTreePages[space] = (this.savedTreePages[space] || []).filter(item => String(item.id) !== id &&

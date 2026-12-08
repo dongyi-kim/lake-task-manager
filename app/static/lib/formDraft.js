@@ -2,12 +2,13 @@ import { clearDraft, loadDraft, saveDraft } from "./draft.js";
 import { resolveDraftKey } from "./draftIdentity.js";
 import { pushToast } from "./toast.js";
 import { confirmBox } from "./confirm.js";
+import { userFacingFailure } from './requestFailure.js';
 
 // Forms own field/receipt state; CommentEditor owns HTML/Blobs in the same immutable scope.
 export function formDraft(scope, fields, editorRef = "ded", resolveKey = resolveDraftKey,
                           preserveMutationEvidence = () => false) {
   return {
-    data: () => ({ formDraftReady: false, formDraftError: "", formDraftRestored: false }),
+    data: () => ({ formDraftReady: false, formDraftError: "", formDraftFailure: null, formDraftRestored: false }),
     computed: { formDraftScope() { return scope.call(this); } },
     created() {
       this.captureFormBaseline();
@@ -34,9 +35,11 @@ export function formDraft(scope, fields, editorRef = "ded", resolveKey = resolve
         this._formBaseline = Object.fromEntries(fields.map(field => [field, JSON.stringify(this[field])]));
       },
       draftError(error) {
-        this.formDraftError = "초안 저장/복원 실패: " + (error.message || error);
-        if (!this._draftWarned) {
-          pushToast({ kind: "error", title: "초안 보존 확인 필요", message: this.formDraftError });
+        this.formDraftError = "초안을 저장하거나 복원하지 못했습니다. 입력한 내용을 유지하고 브라우저 저장 공간을 확인해 주세요.";
+        this.formDraftFailure = userFacingFailure(error, this.formDraftError);
+        // Keep visible forms usable; their inline notice already explains this failure.
+        if (this._formDead && !this._draftWarned) {
+          pushToast({ kind: "error", title: "초안 보존 확인 필요", context: '초안 보존', error: this.formDraftFailure });
           this._draftWarned = true;
         }
       },
@@ -58,7 +61,7 @@ export function formDraft(scope, fields, editorRef = "ded", resolveKey = resolve
             this.formDraftRestored = true;
           }
           this.formDraftReady = true;
-          this.formDraftError = "";
+          this.formDraftError = ""; this.formDraftFailure = null;
         } catch (error) { this.draftError(error); throw error; }
       },
       async flushFormDraft() {
@@ -70,7 +73,7 @@ export function formDraft(scope, fields, editorRef = "ded", resolveKey = resolve
         try {
           await saveDraft(this._formKey, { fields: JSON.parse(JSON.stringify(values)),
             preserveExpiredForMutation: !!preserveMutationEvidence.call(this) });
-          this.formDraftError = "";
+          this.formDraftError = ""; this.formDraftFailure = null;
         } catch (error) { this.draftError(error); throw error; }
       },
       async preserveAndClose() {

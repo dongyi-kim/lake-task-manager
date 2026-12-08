@@ -2,6 +2,16 @@
 // 후보를 편집·검증하는 동안 현재 활성 config는 바뀌지 않고, 마지막 '이 설정 사용'에서만 바뀐다.
 import { agentApi } from "../../lib/agentApi.js";
 import { api } from "../../lib/api.js";
+import { responseFailure, userFacingFailure } from "../../lib/requestFailure.js";
+import RequestNotice from "./RequestNotice.js";
+
+function aiFailure(value) {
+  const error = value instanceof Error ? value : responseFailure(
+    typeof value === "object" && value ? value : { error: String(value || "연결 확인 실패") }, value?.status);
+  if (value && typeof value === "object" && !(value instanceof Error)) error.cause = value;
+  error.service = error.service || "ai";
+  return error;
+}
 
 const PROVIDERS = [
   { k: "aoai", label: "Azure OpenAI", hint: "Azure 배포명과 api-version을 사용합니다.",
@@ -22,6 +32,7 @@ const PROVIDERS = [
 
 export default {
   name: "AgentSettingsDialog",
+  components: { RequestNotice },
   emits: ["close", "saved"],
   data() {
     return {
@@ -73,6 +84,12 @@ export default {
     document.removeEventListener("keydown", this._esc);
   },
   methods: {
+    probeFailure(result) { return result && !result.ok ? aiFailure(result) : null; },
+    modelsFailure(result) {
+      if (!result) return null;
+      if (result.error instanceof Error) return result.error;
+      return result.error || Object.keys(result.denied || {}).length ? aiFailure(result) : null;
+    },
     providerLabel(k) { return (PROVIDERS.find((x) => x.k === k) || {}).label || k; },
     async load(preferId) {
       try {
@@ -81,7 +98,7 @@ export default {
         const id = preferId || this.selectedId || this.st.activeConfigId ||
                    ((this.st.configs || [])[0] || {}).id || "";
         if (id) this.selectConfig(id); else this.selectedId = "";
-      } catch (e) { this.err = (e && e.message) || "설정을 불러오지 못했습니다"; }
+      } catch (e) { this.err = aiFailure(e); }
     },
     selectConfig(id) {
       const row = this.configs.find((x) => x.id === id);
@@ -102,13 +119,13 @@ export default {
     },
     async createConfig() {
       if (this.saving) return;
-      if (!this.addName.trim()) { this.err = "설정 이름을 입력하세요."; return; }
+      if (!this.addName.trim()) { this.err = userFacingFailure(null, "설정 이름을 입력하세요.", { service: "ai", kind: "validation" }); return; }
       this.saving = true; this.err = "";
       try {
         const r = await agentApi.createConfig(this.addName.trim(), this.addProvider);
         this.addOpen = false; this.addName = "";
         await this.load(r.config.id);
-      } catch (e) { this.err = (e && e.message) || "설정을 추가하지 못했습니다"; }
+      } catch (e) { this.err = aiFailure(e); }
       finally { this.saving = false; }
     },
     async importLegacy(old) {
@@ -117,7 +134,7 @@ export default {
       try {
         const r = await agentApi.importLegacyConfig(this.providerLabel(old.provider) + " 이전 설정", old.provider);
         await this.load(r.config.id);
-      } catch (e) { this.err = (e && e.message) || "이전 설정을 가져오지 못했습니다"; }
+      } catch (e) { this.err = aiFailure(e); }
       finally { this.saving = false; }
     },
     async deleteSelected() {
@@ -125,7 +142,7 @@ export default {
       if (!window.confirm(`'${this.selected.name}' 설정을 삭제할까요?`)) return;
       this.busy = true; this.err = "";
       try { await agentApi.deleteConfig(this.selected.id); this.selectedId = ""; await this.load(); }
-      catch (e) { this.err = (e && e.message) || "삭제하지 못했습니다"; }
+      catch (e) { this.err = aiFailure(e); }
       finally { this.busy = false; }
     },
     hasKey(k) { return !!this.masked[k]; },
@@ -140,7 +157,7 @@ export default {
       if (!this.authEdit || this.authEdit.busy || !this.selected) return;
       const secrets = {};
       this.authFields.forEach((f) => { const v = (this.authEdit.values[f[0]] || "").trim(); if (v) secrets[f[0]] = v; });
-      if (!Object.keys(secrets).length) { this.authEdit.err = "바꿀 값을 하나 이상 입력하세요."; return; }
+      if (!Object.keys(secrets).length) { this.authEdit.err = userFacingFailure(null, "바꿀 값을 하나 이상 입력하세요.", { service: "ai", kind: "validation" }); return; }
       this.authEdit.busy = true; this.authEdit.err = "";
       try {
         await agentApi.updateConfig(this.selected.id, { apiVersion: this.form.apiVersion,
@@ -150,14 +167,15 @@ export default {
         await this.load(this.selected.id);
         this.authProbe = result;
         if (result && result.ok) this.authEdit = null;
-      } catch (e) { this.authEdit.err = (e && e.message) || "저장하지 못했습니다"; }
+        else if (this.authEdit) this.authEdit.err = this.probeFailure(result);
+      } catch (e) { if (this.authEdit) this.authEdit.err = aiFailure(e); }
       finally { if (this.authEdit) this.authEdit.busy = false; }
     },
     async loadModels() {
       if (!this.selected || this.busy) return;
       this.busy = true; this.verify = null;
       try { this.models = await agentApi.configModels(this.selected.id); }
-      catch (e) { this.models = { chat: [], simple: [], embed: [], total: 0, error: (e && e.message) || "조회 실패" }; }
+      catch (e) { this.models = { chat: [], simple: [], embed: [], total: 0, error: aiFailure(e) }; }
       finally { this.busy = false; }
     },
     comboVal(kind) { return kind === "chat" ? this.form.chatModel : kind === "simple" ? this.form.chatModelSimple : this.form.embedModel; },
@@ -181,7 +199,7 @@ export default {
       if (!this.selected || this.verifyBusy) return;
       this.verifyBusy = true;
       try { this.verify = await agentApi.verifyConfigModels(this.selected.id, this.models.chat || []); }
-      catch (e) { this.verify = { error: (e && e.message) || "확인 실패" }; }
+      catch (e) { this.verify = { error: aiFailure(e) }; }
       finally { this.verifyBusy = false; }
     },
     async saveModels() {
@@ -200,7 +218,7 @@ export default {
         const result = await agentApi.probeConfig(this.selected.id);
         await this.load(this.selected.id);
         this.probe = result;
-      } catch (e) { this.err = (e && e.message) || "모델 설정을 저장하지 못했습니다"; }
+      } catch (e) { this.err = aiFailure(e); }
       finally { this.saving = false; }
     },
     async activateSelected() {
@@ -208,9 +226,9 @@ export default {
       this.busy = true; this.err = "";
       try {
         const r = await agentApi.activateConfig(this.selected.id);
-        if (r.ok === false) throw new Error(r.error || "활성화하지 못했습니다");
+        if (r.ok === false) throw aiFailure(r);
         this.st = r; this.$emit("saved", r); await this.load(this.selected.id);
-      } catch (e) { this.err = (e && e.message) || "활성화하지 못했습니다"; }
+      } catch (e) { this.err = aiFailure(e); }
       finally { this.busy = false; }
     },
     async saveExtras() {
@@ -222,7 +240,7 @@ export default {
         if (Object.keys(secrets).length) body.secrets = secrets;
         this.st = await agentApi.saveSettings(body); this.extras = { langfusePublicKey: "", langfuseSecretKey: "", langfuseHost: "" };
         this.$emit("saved", this.st);
-      } catch (e) { this.err = (e && e.message) || "추가 설정을 저장하지 못했습니다"; }
+      } catch (e) { this.err = aiFailure(e); }
       finally { this.saving = false; }
     },
     async resetIndex() { await agentApi.resetIndex().catch(() => {}); this.index = await agentApi.indexStats().catch(() => null); },
@@ -231,8 +249,9 @@ export default {
   <div class="ag-back" @click.self="$emit('close')">
     <div class="ag-dlg ag-config-dlg">
       <div class="ag-h"><h3>AI 에이전트 연결 설정</h3><button class="ag-x" @click="$emit('close')">✕</button></div>
-      <div v-if="!st" class="ag-body">불러오는 중…</div>
-      <div v-else class="ag-config-layout">
+      <div v-if="!st && !err" class="ag-body">불러오는 중…</div>
+      <RequestNotice v-if="err && !st" :error="err" service="ai" context="AI 연결 설정" operation="write" />
+      <div v-if="st" class="ag-config-layout">
         <aside class="ag-config-list">
           <div class="ag-config-list-head"><b>내 설정</b><button class="ag-mini" @click="addOpen = true">+ 추가</button></div>
           <button v-for="c in configs" :key="c.id" class="ag-config-item" :class="{ on: c.id === selectedId }" @click="selectConfig(c.id)">
@@ -266,7 +285,7 @@ export default {
                 <input class="ag-keyin" readonly :value="hasKey(f[0]) ? keyShown(f[0]) : ''" :placeholder="hasKey(f[0]) ? '' : '아직 설정되지 않음'">
               </div>
               <button class="ag-mini" @click="openAuthEdit">{{ anyKey() ? '인증 정보 변경' : '인증 정보 입력' }}</button>
-              <div v-if="authProbe" class="ag-probe"><div class="ag-row" :class="authProbe.ok ? 'ok' : 'no'"><b>인증</b><span>{{ authProbe.ok ? '정상' : '실패' }}</span><em>{{ authProbe.error || (authProbe.ms + 'ms') }}</em></div></div>
+              <div v-if="authProbe" class="ag-probe"><div class="ag-row" :class="authProbe.ok ? 'ok' : 'no'"><b>인증</b><span>{{ authProbe.ok ? '정상' : '실패' }}</span><em v-if="authProbe.ok">{{ authProbe.ms }}ms</em></div><RequestNotice :error="probeFailure(authProbe)" service="ai" context="AI 인증 확인" operation="write" /></div>
             </section>
 
             <section class="ag-sec">
@@ -290,9 +309,18 @@ export default {
               <div class="ag-f"><span>임베딩 메타데이터</span><div class="ag-inline-fields"><input v-model="form.embedRevision" placeholder="revision"><input v-model="form.embedPrecision" placeholder="fp16"><input v-model="form.embedDimension" placeholder="dimension"><input v-model="form.embedNormalization" placeholder="l2"></div></div>
               <label v-if="form.provider === 'aoai'" class="ag-f"><span>api-version</span><input v-model="form.apiVersion"></label>
               <div v-if="models.total" class="ag-hint">서버 {{ models.total }}개 · 채팅 {{ models.chat.length }} · 임베딩 {{ models.embed.length }}</div>
-              <div v-if="models.error" class="ag-hint">목록 조회 실패 — {{ models.error }}</div>
-              <div v-if="verify" class="ag-hint">{{ verify.error || ('사용 가능 ' + (verify.ok || []).length + '개 · 제외 ' + Object.keys(verify.denied || {}).length + '개') }}</div>
-              <div v-if="probe" class="ag-probe"><div class="ag-row" :class="probe.chat && probe.chat.ok ? 'ok' : 'no'"><b>채팅</b><span>{{ probe.chat && probe.chat.ok ? '정상' : '실패' }}</span><em>{{ probe.chat && (probe.chat.error || probe.chat.ms + 'ms') }}</em></div><div v-if="probe.simple" class="ag-row" :class="probe.simple.ok ? 'ok' : 'no'"><b>간단한 역할</b><span>{{ probe.simple.ok ? '정상' : '실패' }}</span><em>{{ probe.simple.error || probe.simple.ms + 'ms' }}</em></div><div class="ag-row" :class="probe.embeddings && probe.embeddings.ok ? 'ok' : 'no'"><b>임베딩</b><span>{{ probe.embeddings && probe.embeddings.ok ? '정상' : '실패' }}</span><em>{{ probe.embeddings && (probe.embeddings.error || probe.embeddings.ms + 'ms') }}</em></div></div>
+              <RequestNotice :error="modelsFailure(models)" service="ai" context="모델 목록" :retry="loadModels" :busy="busy" />
+              <div v-if="verify && !verify.error" class="ag-hint">{{ '사용 가능 ' + (verify.ok || []).length + '개 · 제외 ' + Object.keys(verify.denied || {}).length + '개' }}</div>
+              <RequestNotice :error="modelsFailure(verify)" service="ai" context="모델 권한 확인" operation="write" />
+              <div v-if="probe" class="ag-probe">
+                <template v-for="entry in [['chat','채팅'],['simple','간단한 역할'],['embeddings','임베딩']]" :key="entry[0]">
+                  <template v-if="probe[entry[0]]">
+                    <div class="ag-row" :class="probe[entry[0]].ok ? 'ok' : 'no'"><b>{{ entry[1] }}</b><span>{{ probe[entry[0]].ok ? '정상' : '실패' }}</span><em v-if="probe[entry[0]].ok">{{ probe[entry[0]].ms }}ms</em></div>
+                    <RequestNotice :error="probeFailure(probe[entry[0]])" service="ai" :context="entry[1] + ' 연결 확인'" operation="write" />
+                  </template>
+                </template>
+                <RequestNotice v-if="probe.error" :error="probeFailure(probe)" service="ai" context="모델 연결 확인" operation="write" />
+              </div>
               <button class="ag-ok inline" :disabled="saving" @click="saveModels">{{ saving ? '확인 중…' : '저장하고 모델 확인' }}</button>
             </section>
 
@@ -311,14 +339,14 @@ export default {
             <button class="ag-mini" :disabled="saving" @click="saveExtras">추가 설정 저장</button>
             <button v-if="index" class="ag-mini" @click="resetIndex">RAG 색인 비우기</button>
           </details>
-          <div v-if="err" class="ag-err">{{ err }}</div>
+          <RequestNotice v-if="err" :error="err" service="ai" context="AI 연결 설정" operation="write" />
         </main>
       </div>
       <div class="ag-act"><button class="ag-cancel" @click="$emit('close')">닫기</button></div>
 
       <div v-if="addOpen" class="ag-back inner" @click.self="addOpen = false"><div class="ag-dlg small"><div class="ag-h"><h3>연결 설정 추가</h3><button class="ag-x" @click="addOpen = false">✕</button></div><div class="ag-body"><label class="ag-f"><span>설정 이름</span><input v-model="addName" autofocus placeholder="예: 개인 OpenAI, 사내 AOAI"></label><label class="ag-f"><span>연결 방식</span><select v-model="addProvider"><option v-for="p in addProviders" :key="p.k" :value="p.k">{{ p.label }}</option></select></label><div class="ag-hint">같은 연결 방식도 이름을 달리해 여러 개 등록 가능</div></div><div class="ag-act"><button class="ag-ok" :disabled="saving" @click="createConfig">추가</button><button class="ag-cancel" @click="addOpen = false">취소</button></div></div></div>
 
-      <div v-if="authEdit" class="ag-back inner" @click.self="authEdit = null"><div class="ag-dlg small"><div class="ag-h"><h3>{{ form.name }} 인증 정보</h3><button class="ag-x" @click="authEdit = null">✕</button></div><div class="ag-body"><label v-for="f in authFields" :key="f[0]" class="ag-f"><span>{{ f[1] }}</span><input :type="f[3] ? 'password' : 'text'" v-model="authEdit.values[f[0]]" :placeholder="hasKey(f[0]) ? keyShown(f[0]) + ' (비우면 유지)' : f[2]"></label><div v-if="authEdit.err" class="ag-err">{{ authEdit.err }}</div></div><div class="ag-act"><button class="ag-ok" :disabled="authEdit.busy" @click="applyAuth">{{ authEdit.busy ? '확인 중…' : '저장하고 연결 확인' }}</button><button class="ag-cancel" @click="authEdit = null">취소</button></div></div></div>
+      <div v-if="authEdit" class="ag-back inner" @click.self="authEdit = null"><div class="ag-dlg small"><div class="ag-h"><h3>{{ form.name }} 인증 정보</h3><button class="ag-x" @click="authEdit = null">✕</button></div><div class="ag-body"><label v-for="f in authFields" :key="f[0]" class="ag-f"><span>{{ f[1] }}</span><input :type="f[3] ? 'password' : 'text'" v-model="authEdit.values[f[0]]" :placeholder="hasKey(f[0]) ? keyShown(f[0]) + ' (비우면 유지)' : f[2]"></label><RequestNotice v-if="authEdit.err" :error="authEdit.err" service="ai" context="인증 정보 저장" operation="write" /></div><div class="ag-act"><button class="ag-ok" :disabled="authEdit.busy" @click="applyAuth">{{ authEdit.busy ? '확인 중…' : '저장하고 연결 확인' }}</button><button class="ag-cancel" @click="authEdit = null">취소</button></div></div></div>
     </div>
   </div>`,
 };
