@@ -4,6 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from frontend.ticket_dialog.test_ticket_updates_ui import updates_dialog, static_server  # noqa: F401
+from support.request_notices import notice_details
 
 
 @pytest.mark.parametrize('entry', ['header', 'context'])
@@ -156,8 +157,13 @@ def test_partial_clone_keeps_identity_after_a_later_definite_rejection(updates_d
     notice = dialog.locator('.request-notice[data-kind=validation]')
     expect(notice).to_be_visible()
     assert '다시 확인할 수 없습니다' not in notice.inner_text()
-    notice.get_by_text('상세 정보', exact=True).click()
-    expect(notice.locator('pre')).to_contain_text('다시 확인할 수 없습니다')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('다시 확인할 수 없습니다')
+        page.keyboard.press('Tab')
+        assert details.evaluate('el=>el.contains(document.activeElement)')
+        page.keyboard.press('Escape')
+        expect(details).to_have_count(0)
+    expect(dialog).to_be_visible()
     expect(dialog.get_by_label('새 티켓 제목')).to_be_disabled()
     expect(dialog.get_by_role('button', name='같은 요청으로 다시 확인', exact=True)).to_be_visible()
     assert len(requests) == 2 and requests[0] == requests[1]

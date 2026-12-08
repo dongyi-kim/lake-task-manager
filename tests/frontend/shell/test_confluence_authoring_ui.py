@@ -1,5 +1,6 @@
 """Real new-document editor -> DC storage -> shared mock -> authenticated reader."""
 import re
+from support.request_notices import notice_details
 
 from frontend.editor.test_editor_roundtrip_ui import (
     editor_browser, _replace_with_rich_content, PNG_1X1,  # noqa: F401
@@ -205,8 +206,8 @@ def test_partial_attachment_failure_resumes_after_reload_without_recreating_page
     page.on("request", lambda request: calls.update(create=calls["create"] + 1) if request.method == "POST" and request.url == base + "/api/confluence/pages" else None)
     page.get_by_role("button", name="발행", exact=True).click()
     notice = page.locator('.conf-composer .request-notice')
-    notice.get_by_text('상세 정보', exact=True).click()
-    assert re.search('문서는 발행되었습니다.*fixture upload unavailable', notice.locator('pre').inner_text())
+    with notice_details(page,notice) as details:
+        assert re.search('문서는 발행되었습니다.*fixture upload unavailable', details.locator('pre').inner_text())
     assert calls["create"] == 1
     page.reload()
     page.get_by_role("button", name="＋ 새 문서", exact=True).click()
@@ -248,8 +249,8 @@ def test_lost_creation_response_replays_same_request_without_duplicate_document(
     page.locator(".conf-composer .ProseMirror").wait_for()
     page.get_by_role("button", name="발행 이어서 하기", exact=True).click()
     notice = page.locator('.conf-composer .request-notice[data-kind=permission]')
-    notice.get_by_text('상세 정보', exact=True).click()
-    assert 'fixture permission preflight' in notice.locator('pre').inner_text()
+    with notice_details(page,notice) as details:
+        assert 'fixture permission preflight' in details.locator('pre').inner_text()
     assert page.get_by_role("textbox", name="문서 제목", exact=True).is_disabled()
     page.reload()
     page.get_by_role("button", name="＋ 새 문서", exact=True).click()

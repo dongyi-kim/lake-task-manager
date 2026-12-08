@@ -14,10 +14,12 @@ SCENARIOS = {
       for (const error of ['RAW_REMOTE_TRACE', {status:400,message:'RAW_REMOTE_TRACE'},new Error('RAW_REMOTE_TRACE')]) {
         const value=requestFailure(error,{operation:'write'});
         assert.ok(!value.detail.includes('RAW_REMOTE_TRACE'));
+        assert.ok(!value.summary.includes('RAW_REMOTE_TRACE'));
         assert.match(value.technical,/RAW_REMOTE_TRACE/);
       }
       const value=requestFailure(userFacingFailure(new Error('RAW_STORAGE_TRACE'), '입력한 내용은 유지됩니다. 저장 공간을 확인해 주세요.'));
       assert.match(value.detail,/저장 공간/);assert.ok(!value.detail.includes('RAW_STORAGE_TRACE'));
+      assert.equal(value.summary,'입력한 내용은 유지됩니다.');
       assert.match(value.technical,/RAW_STORAGE_TRACE/);
     """,
     "ai_authentication_requires_configuration_instead_of_jira_login": r"""
@@ -122,10 +124,13 @@ SCENARIOS = {
       assert.equal(events[0].type,'request-service-login');
       assert.deepEqual(events[0].detail,{service:'confluence'});
       const huge=make({message:'y'.repeat(10000)});
-      assert.ok(huge.technicalPreview.length<5000);
+      const {default:Details}=await import(DETAILS);
+      const details={...Details.data(),failure:huge.failure};
+      Object.assign(details,Details.methods);
+      assert.ok(Details.computed.technicalPreview.call(details).length<5000);
       let copied='';Object.defineProperty(globalThis,'navigator',{configurable:true,
         value:{clipboard:{writeText:async text=>{copied=text;}}}});
-      assert.equal(copied,''); await huge.copyDetails();
+      assert.equal(copied,''); await details.copyDetails();
       assert.equal(copied,huge.failure.technical); assert.ok(copied.length>=10000);
     """,
 }
@@ -141,7 +146,7 @@ def test_request_failure(scenario):
         pytest.skip("Node.js is required for frontend behavior tests")
     source = "import assert from 'node:assert/strict';\n"
     source += "const {requestFailure}=await import(" + json.dumps((STATIC_ROOT / "lib/requestFailure.js").as_uri()) + ");\n"
-    source += SCENARIOS[scenario].replace("NOTICE", json.dumps((STATIC_ROOT / "components/ui/RequestNotice.js").as_uri())).replace("FAILURE", json.dumps((STATIC_ROOT / "lib/requestFailure.js").as_uri()))
+    source += SCENARIOS[scenario].replace("NOTICE", json.dumps((STATIC_ROOT / "components/ui/RequestNotice.js").as_uri())).replace("FAILURE", json.dumps((STATIC_ROOT / "lib/requestFailure.js").as_uri())).replace("DETAILS", json.dumps((STATIC_ROOT / "components/ui/RequestFailureDetails.js").as_uri()))
     result = subprocess.run([node, "--input-type=module"], input=source,
                             capture_output=True, text=True, encoding="utf-8", timeout=12)
     assert result.returncode == 0, result.stderr

@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from frontend.editor.test_editor_roundtrip_ui import editor_browser  # noqa: F401
+from support.request_notices import notice_details
 
 
 def install_documents(page):
@@ -166,8 +167,8 @@ def test_confluence_tree_favorites_search_revision_and_responsive(editor_browser
     page.reload()
     page.get_by_role("region", name="즐겨찾기", exact=True).get_by_role("button", name="적재 가이드", exact=True).wait_for()
     space_notice = page.locator('.request-notice[data-kind="server"]')
-    space_notice.locator('summary').click()
-    space_notice.locator('pre').filter(has_text="Confluence 연결 대기").wait_for()
+    with notice_details(page,space_notice) as details:
+        details.locator('pre').filter(has_text="Confluence 연결 대기").wait_for()
     state["spaces_fail"] = False
     page.get_by_role("button", name="다시 시도", exact=True).click()
     tree.get_by_role("button", name="적재 가이드", exact=True).wait_for()
@@ -200,8 +201,8 @@ def test_confluence_tree_favorites_search_revision_and_responsive(editor_browser
     state["revision_fail"] = True
     page.get_by_role("button", name="최신 여부 확인", exact=True).click()
     revision_notice = page.locator('.request-notice[data-kind="server"]')
-    revision_notice.locator('summary').click()
-    revision_notice.locator('pre').filter(has_text="최신 확인 실패").wait_for()
+    with notice_details(page,revision_notice) as details:
+        details.locator('pre').filter(has_text="최신 확인 실패").wait_for()
     assert page.locator(".conf-current").count() == 0
     assert page.locator(".conf-document-body h2").first.inner_text() == "버전 3 본문"
     page.get_by_role("button", name="즐겨찾기 해제", exact=True).click()
@@ -417,8 +418,8 @@ def test_confluence_local_lists_fold_and_remember_successful_reads(editor_browse
     page.route("**/api/confluence/pages/404", lambda route: route.fulfill(status=404, json={"service": "confluence", "error": "찾을 수 없음"}))
     page.goto(base + "/#/confluence/404")
     missing_notice = page.locator('.conf-read-notice .request-notice')
-    missing_notice.locator('summary').click()
-    missing_notice.locator('pre').filter(has_text='찾을 수 없음').wait_for()
+    with notice_details(page,missing_notice) as details:
+        details.locator('pre').filter(has_text='찾을 수 없음').wait_for()
     assert missing_notice.get_by_role('button', name='문서 다시 불러오기', exact=True).count() == 0
     assert recent.locator(".conf-tree-title").count() == 2
     assert len(page.request.get(base + '/api/recent?kind=confluence&limit=100').json()) == 2
@@ -450,8 +451,8 @@ def test_unified_search_opens_in_app_and_confluence_auth_is_service_local(editor
     page.route("**/api/confluence/pages/12/revision?*", lambda route: route.fulfill(status=403, json={"service": "confluence", "error": "설정된 Space 범위 밖입니다."}))
     page.get_by_role("button", name="최신 여부 확인", exact=True).click()
     forbidden_notice = page.locator('.request-notice[data-kind="permission"]')
-    forbidden_notice.locator('summary').click()
-    forbidden_notice.locator('pre').filter(has_text="설정된 Space 범위 밖입니다.").wait_for()
+    with notice_details(page,forbidden_notice) as details:
+        details.locator('pre').filter(has_text="설정된 Space 범위 밖입니다.").wait_for()
     assert page.locator(".conf-document").count() == 0
     assert page.locator(".conf-toc").count() == 0
     unexpected = [error for error in errors if not ((error.startswith("HTTP 401 ") or error.startswith("HTTP 403 ")) and "/api/confluence/pages/12/revision" in error)]

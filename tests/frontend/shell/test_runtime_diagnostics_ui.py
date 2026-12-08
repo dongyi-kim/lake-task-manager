@@ -11,6 +11,7 @@ import pytest
 
 from frontend.shell.test_workspace_admin_ui import admin_ui, _evidence  # noqa: F401
 from support.paths import STATIC_ROOT
+from support.request_notices import notice_details
 
 
 @pytest.fixture(scope='module')
@@ -69,8 +70,8 @@ def test_settings_browses_empty_error_and_records_with_download_and_focus(admin_
     response["value"] = {"error": "fixture unavailable"}
     dialog.get_by_role("button", name="새로고침", exact=True).click()
     expect(dialog.locator('.request-notice[data-kind="server"]')).to_be_visible()
-    dialog.locator('.request-notice summary').click()
-    expect(dialog.locator('.request-notice pre')).to_contain_text("fixture unavailable")
+    with notice_details(page,dialog.locator('.request-notice')) as details:
+        expect(details.locator('pre')).to_contain_text("fixture unavailable")
     response["status"] = 200
     response["value"] = {"files": [{"name": "worker.jsonl", "bytes": 200}], "truncated": True,
         "records": [{"at": "2026-11-28T00:00:00Z", "event": "runtime_stalled", "pid": 12,

@@ -3,11 +3,12 @@
 import { api } from "../../lib/api.js";
 import StatusBanner from './StatusBanner.js';
 import { requestFailure } from '../../lib/requestFailure.js';
+import RequestFailureDetails from './RequestFailureDetails.js';
 export default {
   name: "LoginOverlay",
-  components: { StatusBanner },
+  components: { StatusBanner, RequestFailureDetails },
   props: { ready: Boolean },
-  data() { return { show: false, busy: false, msg: "", loginError: null,
+  data() { return { show: false, busy: false, msg: "", loginError: null, detailsOpen: false,
                     service: 'jira', pendingServices: [], jiraNeedsLogin: false,
                     manualRetryRequired: false,
                     prog: 0, phase: "auto" }; },   // prog 0~100(자동로그인 타임아웃 진행바), phase: auto|manual
@@ -55,7 +56,8 @@ export default {
       if (h?.needLogin) this.kick();
     }).catch(() => {});
   },
-  computed: { loginDetails() { return requestFailure(this.loginError, {service:this.service,operation:'write'})?.technical || ''; } },
+  computed: { loginFailure() { return requestFailure(this.loginError, {service:this.service,operation:'write'}); } },
+  watch: {loginError() { this.detailsOpen=false; }},
   methods: {
     async kick() {
       if (this._silentChecking || this.manualRetryRequired) return;
@@ -172,7 +174,8 @@ export default {
     <div v-if="show" class="stbanner authenticating login-notice" role="status">
         <span class="stb-dot"></span><b>{{ {jira:'Jira',confluence:'Confluence',bitbucket:'Bitbucket'}[service] }} 연결</b>
         <span class="stb-hint">{{ msg || '연결을 복구하려면 로그인해 주세요. 현재 화면과 작성 중인 내용은 유지됩니다.' }}</span>
-        <details v-if="loginDetails" class="request-notice-details"><summary>로그인 오류 상세</summary><pre>{{ loginDetails }}</pre></details>
+        <button v-if="loginFailure" type="button" @click="detailsOpen=true">상세 보기</button>
+        <RequestFailureDetails v-if="detailsOpen && loginFailure" :failure="loginFailure" :context="service + ' 로그인'" @close="detailsOpen=false" />
         <span v-if="pendingServices.length" class="stb-hint">다른 서비스의 로그인 요청 {{ pendingServices.length }}건이 대기 중입니다.</span>
         <template v-if="busy">
           <div class="login-prog" :class="{ manual: phase === 'manual' }"><i :style="{ width: prog + '%' }"></i></div>

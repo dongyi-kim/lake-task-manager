@@ -1,5 +1,6 @@
 """Rendered failures retain independent ticket panels and never replay an uncertain write."""
 from frontend.ticket_dialog.test_ticket_updates_ui import updates_dialog, static_server  # noqa: F401
+from support.request_notices import notice_details
 
 def _diagnostics(page):
     page.on('pageerror', lambda error: print('PAGE ERROR:', error))
@@ -17,8 +18,8 @@ def test_forbidden_comments_offer_details_without_login_or_hiding_ticket(updates
     expect(notice).to_be_visible()
     expect(notice.get_by_role('button', name='Jira 로그인')).to_have_count(0)
     expect(page.get_by_text('읽을 본문', exact=True)).to_be_visible()
-    notice.get_by_text('상세 정보', exact=True).click()
-    expect(notice.locator('pre')).to_contain_text('comment access forbidden')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('comment access forbidden')
 
 
 def test_failed_history_retries_only_history_and_keeps_title_editable(updates_dialog):

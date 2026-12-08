@@ -123,8 +123,8 @@ export default {
     if (!this.formDraftRestored && !this.pendingTransitionPayload) this.initAssignee();
     // Capture Escape before parent menus so the same durable close path saves form and editor state.
     this._guardEscape = (event) => {
-      // confirmBox owns Escape while its own overlay is open.
-      if (event.key !== "Escape" || this._confirmingClose) return;
+      // Child native dialogs and confirmBox own their own Escape.
+      if (event.key !== "Escape" || this._confirmingClose || event.target?.closest?.('dialog[open]')) return;
       event.preventDefault(); event.stopImmediatePropagation();
       this.closeGuarded();
     };

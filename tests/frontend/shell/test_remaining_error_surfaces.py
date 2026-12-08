@@ -4,6 +4,7 @@ import json
 import pytest
 
 from frontend.shell.test_request_notice_consumers import notice_ui, static_server, mount  # noqa: F401
+from support.request_notices import notice_details
 
 
 def test_error_toast_keeps_raw_title_and_message_in_closed_details(notice_ui):
@@ -16,12 +17,12 @@ def test_error_toast_keeps_raw_title_and_message_in_closed_details(notice_ui):
     }""")
     notice = page.locator('.toast .request-notice')
     expect(notice).to_be_visible()
-    expect(notice.locator('strong')).to_contain_text('파일 다운로드')
+    expect(notice.locator('.request-notice-title')).to_contain_text('파일 다운로드')
     assert 'RAW_TOAST_' not in page.locator('body').inner_text()
     assert page.evaluate('vm.toasts[0]._t') is None
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('RAW_TOAST_TITLE')
-    expect(notice.locator('pre')).to_contain_text('RAW_TOAST_STACK')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('RAW_TOAST_TITLE')
+        expect(details.locator('pre')).to_contain_text('RAW_TOAST_STACK')
     page.get_by_role('button', name='닫기', exact=True).click()
     expect(notice).to_have_count(0)
 
@@ -39,8 +40,8 @@ def test_large_comment_failure_can_retry_without_showing_raw_error(notice_ui):
     notice = page.locator('.tkt-cmt-b .request-notice[data-kind=server]')
     expect(notice).to_be_visible()
     assert 'RAW_COMMENT_STACK' not in page.locator('body').inner_text()
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('RAW_COMMENT_STACK')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('RAW_COMMENT_STACK')
     notice.get_by_role('button', name='다시 불러오기', exact=True).click()
     expect(page.get_by_text('Recovered complete comment', exact=True)).to_be_visible()
     expect(notice).to_have_count(0)
@@ -60,8 +61,8 @@ def test_login_failure_preserves_explicit_retry_and_hides_technical_detail(notic
     expect(notice.get_by_role('button', name='다시 시도', exact=True)).to_be_enabled()
     assert 'RAW_LOGIN_STACK' not in page.locator('body').inner_text()
     assert page.evaluate('loginWrites') == 1
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('RAW_LOGIN_STACK')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('RAW_LOGIN_STACK')
 
 
 @pytest.mark.parametrize('ending', [
@@ -83,8 +84,8 @@ def test_ai_failed_final_keeps_streamed_answer_and_failure_notice(notice_ui, end
     expect(page.locator('.agent-turn.agent')).to_contain_text('Already collected progress')
     assert 'RAW_FINAL_STACK' not in page.locator('body').inner_text()
     assert page.evaluate('vm.busy') is False
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('RAW_FINAL_STACK')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('RAW_FINAL_STACK')
 
 
 def test_editor_loader_failure_uses_notice_and_keeps_raw_detail_collapsed(notice_ui):
@@ -94,10 +95,10 @@ def test_editor_loader_failure_uses_notice_and_keeps_raw_detail_collapsed(notice
     mount(page, 'ui/CommentEditor', "api.mentionUsers=async()=>[];", {'ticketKey':'DL-1'})
     notice = page.locator('.cmt-editor .request-notice[data-kind=network]')
     expect(notice).to_be_visible()
-    expect(notice).to_contain_text('에디터를 닫고 다시 열어 주세요.')
     assert 'RAW_EDITOR_LOADER_STACK' not in page.locator('body').inner_text()
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('RAW_EDITOR_LOADER_STACK')
+    with notice_details(page,notice) as details:
+        expect(details).to_contain_text('에디터를 닫고 다시 열어 주세요.')
+        expect(details.locator('pre')).to_contain_text('RAW_EDITOR_LOADER_STACK')
 
 
 def test_partial_approval_toast_keeps_success_counts_without_raw_error(notice_ui):
@@ -122,5 +123,5 @@ def test_partial_approval_toast_keeps_success_counts_without_raw_error(notice_ui
     assert 'RAW_APPROVAL_FAILURE' not in page.locator('body').inner_text()
     assert len(calls) == 1
     assert calls[0]['token'] == 'approved-once'
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('RAW_APPROVAL_FAILURE')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('RAW_APPROVAL_FAILURE')
