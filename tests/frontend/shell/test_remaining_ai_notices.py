@@ -1,6 +1,7 @@
 """AI setup and editor failures keep drafts and hide provider details by default."""
 from frontend.shell.test_request_notice_consumers import mount, notice_ui  # noqa: F401
 from frontend.shell.test_local_mcp_ui import static_server  # noqa: F401
+from support.request_notices import notice_details
 
 
 def test_ai_config_write_failure_keeps_form_and_does_not_retry(notice_ui):
@@ -25,8 +26,8 @@ def test_ai_config_write_failure_keeps_form_and_does_not_retry(notice_ui):
     assert 'PRIVATE_CONFIG_STACK_MARKER' not in page.locator('body').inner_text()
     expect(notice.get_by_role('button', name='다시 불러오기', exact=True)).to_have_count(0)
     assert len(writes) == 1
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('PRIVATE_CONFIG_STACK_MARKER')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('PRIVATE_CONFIG_STACK_MARKER')
 
 
 def test_ai_provider_auth_failure_hides_raw_detail_and_never_offers_jira_login(notice_ui):
@@ -52,8 +53,8 @@ def test_ai_provider_auth_failure_hides_raw_detail_and_never_offers_jira_login(n
     expect(page.get_by_role('button', name='Jira 로그인', exact=True)).to_have_count(0)
     assert page.evaluate('loginRequests') == []
     assert probes == ['POST']
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('PRIVATE_PROVIDER_AUTH_MARKER')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('PRIVATE_PROVIDER_AUTH_MARKER')
 
 
 def test_settings_probe_failures_hide_raw_tooltips_and_login_only_selected_service(notice_ui):
@@ -77,8 +78,8 @@ def test_settings_probe_failures_hide_raw_tooltips_and_login_only_selected_servi
     notice.get_by_role('button', name='Confluence 로그인', exact=True).click()
     assert page.evaluate('loginRequests') == [{'service': 'confluence'}]
     expect(page.locator('.sm-state.off')).to_have_count(2)
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('PRIVATE_SSO_MARKER')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('PRIVATE_SSO_MARKER')
 
 
 def test_ai_stream_http_failure_keeps_turn_and_uncertain_metadata_in_notice(notice_ui):
@@ -106,5 +107,5 @@ def test_ai_stream_http_failure_keeps_turn_and_uncertain_metadata_in_notice(noti
     expect(notice.get_by_role('button', name='다시 불러오기', exact=True)).to_have_count(0)
     expect(notice.get_by_role('button', name='Jira 로그인', exact=True)).to_have_count(0)
     assert len(calls) == 1
-    notice.locator('summary').click()
-    expect(notice.locator('pre')).to_contain_text('PRIVATE_STREAM_STACK_MARKER')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('PRIVATE_STREAM_STACK_MARKER')

@@ -57,8 +57,17 @@ export function requestFailure(error, { service = 'jira', operation = 'read', co
   const safeRead = operation === 'read';
   const loginRequired = canLogin && status !== 403 && explicit !== 'permission' && !value('authRecovered') && !value('authRecoveryPending')
     && (status === 401 || value('needLogin') === true || explicit === 'auth');
+  const summaries = {
+    uncertain: '처리 결과 미확정', partial: safeRead ? '일부 조회 미완료' : '일부 처리 결과 확인 필요',
+    permission: '접근 권한 없음', 'not-found': '대상을 찾을 수 없음',
+    'auth-recovered': '연결 복구됨', 'auth-pending': '연결 확인 중',
+    auth: canLogin ? '로그인 필요' : '인증 설정 확인 필요',
+    timeout: '응답 지연', busy: '서버 요청 지연', server: '서버 오류', network: '연결 실패',
+    validation: '입력 확인 필요', unknown: safeRead ? '조회 실패' : '처리 실패',
+  };
   const result = (kind, title, detail, canRetry = false, needsLogin = false) => ({
     kind, title, detail: publicMessage || detail, technical: technicalText(error), service, uncertain, canRetry, needsLogin,
+    summary: publicMessage ? (publicMessage.match(/^.*?[.!?](?:\s|$)/u)?.[0].trim() || publicMessage) : summaries[kind],
   });
   const retryHint = safeRead
     ? '잠시 후 이 내용만 다시 불러올 수 있습니다.'

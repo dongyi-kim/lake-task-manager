@@ -8,6 +8,7 @@ import pytest
 from frontend.shell.test_local_mcp_ui import static_server  # noqa: F401
 from support.browser import launch_chromium
 from support.paths import STATIC_ROOT
+from support.request_notices import notice_details
 
 
 @pytest.fixture
@@ -112,8 +113,8 @@ def test_settings_write_failure_keeps_draft_without_mutation_retry(notice_ui):
     expect(notice).to_be_visible()
     expect(field).to_have_value("12")
     expect(notice.get_by_role("button", name="다시 불러오기", exact=True)).to_have_count(0)
-    notice.locator("summary").click()
-    expect(notice.locator("pre")).to_contain_text("fixture save unavailable")
+    with notice_details(page,notice) as details:
+        expect(details.locator("pre")).to_contain_text("fixture save unavailable")
     assert page.evaluate("writes") == 1
 
 

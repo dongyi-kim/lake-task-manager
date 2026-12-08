@@ -1,5 +1,6 @@
 """Remote diagnostics remain in closed details while macro inputs and content remain usable."""
 from frontend.shell.test_request_notice_consumers import notice_ui, static_server, mount  # noqa: F401
+from support.request_notices import notice_details
 
 
 def test_macro_search_error_hides_raw_diagnostics_until_details_are_open(notice_ui):
@@ -13,8 +14,8 @@ def test_macro_search_error_hides_raw_diagnostics_until_details_are_open(notice_
     expect(page.get_by_placeholder('문서 제목 검색')).to_have_value('보존할 검색어')
     assert 'RAW_MACRO_FORBIDDEN' not in page.locator('body').inner_text()
     expect(notice.get_by_role('button', name='Confluence 로그인')).to_have_count(0)
-    notice.get_by_text('상세 정보', exact=True).click()
-    expect(notice.locator('pre')).to_contain_text('RAW_MACRO_FORBIDDEN')
+    with notice_details(page,notice) as details:
+        expect(details.locator('pre')).to_contain_text('RAW_MACRO_FORBIDDEN')
 
 
 def test_macro_child_failure_keeps_known_tree_and_retries_only_failed_branch(notice_ui):

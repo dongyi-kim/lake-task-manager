@@ -16,40 +16,44 @@ body .tkt-ov .tkt-dlg, body .tkt-ov.expanded .tkt-dlg, body .ticket-action-dialo
   max-height: calc(100dvh - 80px - var(--connection-notice-height, 0px));
 }
 .request-notice {
-  display: flex; align-items: flex-start; gap: 10px;
-  min-width: 0; margin: 12px 0; padding: 14px 16px;
-  border: 1px solid var(--border-hi); border-radius: 8px;
-  background: var(--panel); color: var(--text);
-  font-size: 13px; line-height: 1.6; text-align: left;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+  min-width: 0; margin: 6px 0; padding: 0; border: 0;
+  background: transparent; color: var(--danger);
+  font-size: 12px; line-height: 1.5; text-align: left;
+}
+.request-notice.is-pending { color: var(--muted); }
+.request-notice-title {
+  flex: 1 1 140px; min-width: 0; max-width: 100%; color: inherit; font-weight: 500;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.request-notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 0; }
+.request-notice button, .request-failure-dialog button {
+  min-height: 24px; padding: 2px 6px; border: 1px solid var(--border-hi);
+  border-radius: 4px; background: transparent; color: var(--text);
+  font: inherit; line-height: 1.4; cursor: pointer; white-space: nowrap;
+}
+.request-notice button:hover, .request-failure-dialog button:hover { background: var(--panel-2); }
+.request-notice button:disabled { cursor: wait; opacity: .65; }
+.request-notice button:focus-visible, .request-failure-dialog :is(button,pre):focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.request-failure-dialog {
+  box-sizing: border-box; position: fixed; inset: 0; width: min(600px, calc(100vw - 32px));
+  max-width: none; max-height: calc(100dvh - 48px); margin: auto; padding: 18px 20px;
+  border: 1px solid var(--border-hi); border-radius: 8px; overflow: auto;
+  background: var(--panel); color: var(--text); box-shadow: 0 12px 44px #0004;
+  font-size: 13px; line-height: 1.5; text-align: left;
   word-break: keep-all; overflow-wrap: anywhere;
 }
-.request-notice-icon {
-  display: inline-flex; align-items: center; justify-content: center;
-  flex: 0 0 20px; height: 20px; margin-top: 2px;
-  border: 1px solid var(--border-hi); border-radius: 50%;
-  color: var(--muted); font-weight: 700;
-}
-.request-notice-body { min-width: 0; flex: 1; }
-.request-notice-title { display: block; color: var(--text); font-size: 13px; font-weight: 650; }
-.request-notice p { margin: 4px 0 0; color: var(--muted); }
-.request-notice .request-notice-cached { color: var(--muted-2); }
-.request-notice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.request-notice button {
-  min-height: 36px; padding: 6px 12px; border: 1px solid var(--border-hi);
-  border-radius: 6px; background: var(--panel); color: var(--text);
-  font: inherit; line-height: 1.4; cursor: pointer; white-space: normal;
-}
-.request-notice button:hover { background: var(--panel-2); }
-.request-notice button:disabled { cursor: wait; opacity: .65; }
-.request-notice button:focus-visible, .request-notice summary:focus-visible,
-.request-notice pre:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.request-notice-details { margin-top: 10px; color: var(--muted); }
-.request-notice-details summary { width: fit-content; padding: 3px 0; cursor: pointer; }
-.request-notice-details[open] summary { margin-bottom: 6px; }
-.request-notice-details button { font-size: 12px; }
-.request-notice-copy { display: inline-block; margin: 4px 0 4px 8px; font-size: 12px; }
-.request-notice-details pre {
-  max-height: 180px; overflow: auto; margin: 8px 0 0; padding: 10px;
+.request-failure-dialog::backdrop { background: #0006; }
+.request-failure-dialog header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.request-failure-dialog h3 { margin: 0; font-size: 14px; line-height: 1.5; }
+.request-failure-dialog p { margin: 12px 0; }
+.request-failure-dialog .request-notice-cached { color: var(--muted); }
+.request-failure-copy { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.request-failure-copy span { font-size: 12px; color: var(--muted); }
+.request-failure-dialog pre {
+  max-height: min(340px, 45dvh); overflow: auto; margin: 10px 0 0; padding: 10px;
   border: 1px solid var(--border); border-radius: 5px;
   background: var(--panel-2); color: var(--muted);
   font-size: 12px; line-height: 1.5; white-space: pre-wrap;
@@ -57,7 +61,6 @@ body .tkt-ov .tkt-dlg, body .tkt-ov.expanded .tkt-dlg, body .ticket-action-dialo
 }
 @media (max-width: 600px) {
   .connection-notice-host button { min-height: 44px; }
-  .request-notice { padding: 12px; gap: 8px; }
-  .request-notice button { min-height: 44px; }
-  .request-notice-details summary { min-height: 44px; display: list-item; align-content: center; }
+  .request-notice button, .request-failure-dialog button { min-height: 32px; }
+  .request-failure-dialog { padding: 14px 16px; }
 }

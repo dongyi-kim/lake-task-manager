@@ -56,7 +56,10 @@ export default {
       if (p.quickOpenHotkey) this.hotkey = p.quickOpenHotkey;
       this.agentOn = !!p.agentEnabled; this.agentWhy = p.agentReason || ""; })
       .catch(() => {});
-    this._onDoc = (e) => { if (this.open && this.$el && !this.$el.contains(e.target)) this.close(); };
+    this._onDoc = (e) => {
+      if (e.target?.closest?.('dialog[open]')) return;
+      if (this.open && this.$el && !this.$el.contains(e.target)) this.close();
+    };
     document.addEventListener("click", this._onDoc, true);
     document.addEventListener("keydown", this._onEsc = (e) => { if (e.key === "Escape" && this.open) this.close(); });
     // 로그인이 방금 성공하면(서버가 auth-ok 를 쏜다) 4초 폴링을 기다리지 말고 **즉시** 다시 확인한다.

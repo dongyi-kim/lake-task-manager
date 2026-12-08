@@ -37,9 +37,15 @@ def test_each_panel_preserves_failure_state_and_can_retry_after_auth():
     assert 'if (this.timelineErr) this.retryTimeline();' in src
     assert 'retryPanel(name) { return this._loadDialogPanel(name, this.keyId, this._req, true); }' in src
     assert 'v-for="name in failedAuxPanels"' in src
-    assert "{{ panelLabel(name) }} 재시도" in src
-    assert "panelError('comments')" in src
-    assert "@click=\"retryPanel('comments')\"" in src
+    auxiliary_notice = src[src.index('<RequestNotice v-for="name in failedAuxPanels"'):].split('/>', 1)[0]
+    assert ':error="panelError(name)"' in auxiliary_notice
+    assert ':context="panelLabel(name)"' in auxiliary_notice
+    assert ':retry="() => retryPanel(name)"' in auxiliary_notice
+    assert ':retry-label="panelLabel(name) + \' 다시 불러오기\'"' in auxiliary_notice
+    comments_notice = src[src.index('<RequestNotice v-if="panelError(\'comments\')"'):].split('/>', 1)[0]
+    assert ':error="panelError(\'comments\')"' in comments_notice
+    assert ':retry="() => retryPanel(\'comments\')"' in comments_notice
+    assert ':cached="!!comments?.length"' in comments_notice
     assert "panelReady('related') && !related.length" in src
     assert "panelReady('attachments') && !atts.length" in src
     assert "panelReady('documents') && !refDocs.length" in src
