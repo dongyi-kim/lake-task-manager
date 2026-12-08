@@ -4,6 +4,7 @@
 // (이 Epic 에 함께 넣을 Task 를 검색해 다중선택). 제출: Epic 생성 → 선택 Task 에 Epic Link 설정 →
 // (설명 있으면) 생성된 키로 이미지 업로드 + 설명 저장.
 import { api } from "../../lib/api.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from './RequestNotice.js';
 import Avatar from "./Avatar.js";
 import TypeBadge from "./TypeBadge.js";
@@ -19,7 +20,7 @@ import { formDraft } from "../../lib/formDraft.js";
 export default {
   name: "EpicCreateDialog",
   mixins: [formDraft(function () { return "create:epic"; }, ["ep", "selected", "pickOpen", "descOpen", "createdKey", "createMutationId", "pendingCreatePayload"])],
-  components: { RequestNotice, Avatar, TypeBadge, FieldEdit, PriIcon, CommentEditor },
+  components: { DialogNoticeScope, RequestNotice, Avatar, TypeBadge, FieldEdit, PriIcon, CommentEditor },
   emits: ["close", "created"],
   data() {
     return {
@@ -158,6 +159,7 @@ export default {
       <span class="nk-h-s">최상위 Epic 을 만들고, 기존 Task 를 담을 수 있습니다</span>
       <button class="lp-x" @click="closeGuarded()" aria-label="닫기">✕</button>
     </div>
+    <DialogNoticeScope>
 
     <input ref="sum" v-model="ep.summary" class="nk-sum" maxlength="200"
            placeholder="이 Epic 은 무엇인가요? (요약)" @keydown.enter.prevent="submit">
@@ -252,6 +254,7 @@ export default {
       <button class="cmt-ed-btn primary" :disabled="!formDraftReady || !canCreate || busy" @click="submit">
         {{ busy ? '저장 중…' : createdKey ? '남은 내용 저장' : 'Epic 만들기' }}</button>
     </div>
+    </DialogNoticeScope>
   </div>
   </div>
   </Teleport>`,

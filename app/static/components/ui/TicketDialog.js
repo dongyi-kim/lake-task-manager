@@ -2,6 +2,7 @@
 // description 은 백엔드에서 **정화된 HTML**(app/htmlsafe.py) 이라 v-html 로 그대로 렌더(table/code/quote/panel/callout/img).
 // 코멘트 텍스트는 Vue 기본 이스케이프({{ }})로 안전 표시. Esc/백드롭/X 로 닫기.
 import { api } from "../../lib/api.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from './RequestNotice.js';
 import { responseFailure, userFacingFailure } from '../../lib/requestFailure.js';
 import { RequestPool } from "../../lib/requestPool.js";
@@ -59,7 +60,7 @@ const enrichmentPool = new RequestPool(2, 32);
 const MAX_DISPLAY_COMMENTS = 100;
 export default {
   name: "TicketDialog",
-  components: { RequestNotice, TypeBadge, Avatar, CommentEditor, CommentBody, TicketActionsButton, SettingsMenu, LinkPicker, FieldEdit, PriIcon,
+  components: { DialogNoticeScope, RequestNotice, TypeBadge, Avatar, CommentEditor, CommentBody, TicketActionsButton, SettingsMenu, LinkPicker, FieldEdit, PriIcon,
                 TransitionDialog, DueText, NewChildDialog },
   // mode: dialog(모달, 기본) | page(새 창 전용 단독 페이지 — 오버레이·닫기 없음)
   props: { keyId: { type: String, required: true },
@@ -1546,6 +1547,7 @@ export default {
             <button v-if="!isPage" class="tb-btn ico close" @click="closeGuarded()" aria-label="닫기" title="닫기">✕</button>
           </span>
         </div>
+        <DialogNoticeScope inset>
 
         <!-- 스크롤 주체는 **본문**이다. 다이얼로그 전체를 스크롤시키면 바가 타이틀바
              옆까지 올라와 모서리 밖으로 삐져나온 것처럼 보인다. -->
@@ -2164,6 +2166,7 @@ export default {
             </div>
           </div>
         </div>
+        </DialogNoticeScope>
       </div>
 
       <div v-if="zoom" class="tkt-zoom" @click="zoom = null">

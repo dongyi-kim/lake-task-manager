@@ -1,4 +1,5 @@
 import { api } from '../../lib/api.js';
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from './RequestNotice.js';
 
 const FIELDS = [
@@ -12,7 +13,7 @@ const FIELDS = [
 ];
 export default {
   name: 'CacheSettingsDialog', emits: ['close'],
-  components: { RequestNotice },
+  components: { DialogNoticeScope, RequestNotice },
   data: () => ({ fields: FIELDS, values: {}, loading: true, busy: false, error: '', requestError: null, errorOperation: 'read', saved: '' }),
   mounted() { this.load(); },
   methods: {
@@ -47,6 +48,7 @@ export default {
     <section class="ag-dlg" role="dialog" aria-modal="true" aria-labelledby="cache-settings-title"
              style="width: min(480px, 94vw); padding: 24px" @keydown.esc="$emit('close')">
       <h2 id="cache-settings-title">캐시 설정</h2>
+      <DialogNoticeScope>
       <p>저장된 내용을 먼저 표시하고, 갱신 간격이 지난 데이터는 뒤에서 확인합니다.</p>
       <p v-if="loading">설정 불러오는 중…</p>
       <RequestNotice :error="requestError" service="app" context="캐시 설정" :operation="errorOperation"
@@ -57,7 +59,7 @@ export default {
           <input type="number" min="1" :max="f[4]" step="1" required v-model.number="values[f[0]]"
                  :aria-label="f[1]" style="width:90px" /> {{ f[2] }}
         </label>
-        <p v-if="error" role="alert" style="color:var(--red,#c0392b)">{{ error }}</p>
+        <RequestNotice v-if="error" :error="{kind:'validation',publicMessage:error}" service="app" context="캐시 설정" operation="write" />
         <p v-if="saved" role="status">{{ saved }}</p>
         <div style="display:flex;gap:8px;justify-content:flex-end">
           <button type="button" class="btn" @click="defaults" :disabled="busy">기본값 복원</button>
@@ -65,5 +67,6 @@ export default {
           <button type="submit" class="btn primary" :disabled="busy">{{ busy ? '저장 중…' : '저장' }}</button>
         </div>
       </form>
+      </DialogNoticeScope>
     </section></div></teleport>`,
 };

@@ -83,6 +83,7 @@ export default {
   },
   template: `
   <div class="toaststack">
+    <slot />
     <transition-group name="toast">
       <div v-for="t in toasts" :key="t.id" class="toast" :class="'k-' + t.kind"
            @mouseenter="pause(t)" @mouseleave="resume(t)" role="status">

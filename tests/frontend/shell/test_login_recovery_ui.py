@@ -66,12 +66,13 @@ def login_ui(static_server):
           <script type="module">
             import {createApp} from '/vendor/vue.esm-browser.prod.js';
             import LoginOverlay from '/components/ui/LoginOverlay.js';
+            import ToastStack from '/components/ui/ToastStack.js';
             window.__authOK=0;
             window.addEventListener('auth-ok',()=>window.__authOK++);
-            createApp({components:{LoginOverlay},template:`<main><h1>작성 중인 티켓</h1>
+            createApp({components:{LoginOverlay,ToastStack},template:`<main class="wrap"><header class="top">Lake Task Manager</header><h1>작성 중인 티켓</h1>
               <textarea aria-label="작성 중인 내용">초안 유지</textarea>
               <button @click="$refs.login.doLogin()">로그인 화면 열기</button>
-              <LoginOverlay ref="login" /></main>`}).mount('#app');
+              <ToastStack><LoginOverlay ref="login" :ready="true" /></ToastStack></main>`}).mount('#app');
           </script></body></html>"""))
         page.clock.install()
         page.goto(static_server + "/")

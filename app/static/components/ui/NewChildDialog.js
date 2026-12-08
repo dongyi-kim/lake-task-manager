@@ -9,6 +9,7 @@
 // 입력 방식은 티켓 정보와 같다 — 값이 그대로 보이고 누르면 같은 팝업(FieldEdit)이 열린다.
 // 필수(제목·우선순위·타입)는 비워 둔 채 연다. 기한/컴포넌트는 상위 것을 물려받는다.
 import { api } from "../../lib/api.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from './RequestNotice.js';
 import { userFacingFailure } from '../../lib/requestFailure.js';
 import Avatar from "./Avatar.js";
@@ -34,7 +35,7 @@ const DEFAULT_SUBTASK_TYPES = ["Sub-Task"];
 export default {
   name: "NewChildDialog",
   mixins: [formDraft(function () { return "create:child:" + (this.parent ? "parent:" + this.parent : this.pickKind || "task"); }, ["nc", "d", "resolved", "fixed", "voc", "descOpen", "createdKey", "createMutationId", "pendingCreatePayload"])],
-  components: { RequestNotice, Avatar, TypeBadge, FieldEdit, PriIcon, CommentEditor },
+  components: { DialogNoticeScope, RequestNotice, Avatar, TypeBadge, FieldEdit, PriIcon, CommentEditor },
   props: {
     // ── 티켓 내부('＋')에서 열 때: 상위 상수 고정 ──
     parent: { type: String, default: "" },         // 부모 티켓 키(고정)
@@ -313,6 +314,7 @@ export default {
     <div class="nk-h">{{ title }}
       <button class="lp-x" @click="closeGuarded()" aria-label="닫기">✕</button>
     </div>
+    <DialogNoticeScope>
 
     <!-- 상위 — 고정(상수) / 고른 결과(칩+변경) / 고르는 중(검색) -->
     <div class="nk-parent">
@@ -375,9 +377,8 @@ export default {
         </FieldEdit></span></div>
       <div v-else><span class="k">티켓 타입</span><span class="val">
         <TypeBadge :type="nc.type" /></span></div>
-      <div v-if="typeLoading || typeErr" class="nk-type-note" :class="{ warn: typeErr }">
-        {{ typeErr || 'Jira 타입 목록 확인 중…' }}
-      </div>
+      <div v-if="typeLoading" class="nk-type-note">Jira 타입 목록 확인 중…</div>
+      <RequestNotice v-if="typeErr" :error="{publicMessage:typeErr,partial:true}" context="티켓 타입" :cached="!!d.types.length" />
 
       <div><span class="k">작업 기한</span><span class="val">
         <FieldEdit :ticket="d.parent" field="duedate" local :value="nc.duedate"
@@ -434,6 +435,7 @@ export default {
         {{ busy ? '저장 중…' : createdKey ? '남은 내용 저장' : '만들기' }}</button>
     </div>
     </template>
+    </DialogNoticeScope>
   </div>
   </div>
   </Teleport>`,

@@ -13,14 +13,11 @@ export default {
                     manualRetryRequired: false,
                     prog: 0, phase: "auto" }; },   // prog 0~100(자동로그인 타임아웃 진행바), phase: auto|manual
   mounted() {
-    this._resize = () => document.documentElement.style.setProperty('--connection-notice-height',
-      (this.$refs.host?.getBoundingClientRect().height || 0) + 'px');
-    this._observer = new ResizeObserver(this._resize);
-    this._observer.observe(this.$refs.host);
     this._onServiceLogin = event => {
       const service = event.detail?.service;
       if (!['jira', 'confluence', 'bitbucket'].includes(service)) return;
       if (this.busy) {
+        this.show = true;
         if (service !== this.service && !this.pendingServices.includes(service)) this.pendingServices.push(service);
         return;
       }
@@ -166,24 +163,26 @@ export default {
     window.removeEventListener("auth-ok", this._onAuthOk);
     window.removeEventListener("auth-login-state", this._onLoginState);
     window.removeEventListener('request-service-login', this._onServiceLogin);
-    clearTimeout(this._serviceTimer); this._observer.disconnect();
-    document.documentElement.style.removeProperty('--connection-notice-height');
+    clearTimeout(this._serviceTimer);
   },
   template: `
-    <div ref="host" class="connection-notice-host">
-    <div v-if="show" class="stbanner authenticating login-notice" role="status">
-        <span class="stb-dot"></span><b>{{ {jira:'Jira',confluence:'Confluence',bitbucket:'Bitbucket'}[service] }} 연결</b>
-        <span class="stb-hint">{{ msg || '연결을 복구하려면 로그인해 주세요. 현재 화면과 작성 중인 내용은 유지됩니다.' }}</span>
-        <button v-if="loginFailure" type="button" @click="detailsOpen=true">상세 보기</button>
+    <div v-if="show" class="toast connection-toast login-notice" role="status">
+      <div class="toast-body">
+        <b class="toast-t">{{ {jira:'Jira',confluence:'Confluence',bitbucket:'Bitbucket'}[service] }} 연결</b>
+        <span class="connection-copy">{{ msg || '연결을 복구하려면 로그인해 주세요. 작성 중인 내용은 유지됩니다.' }}</span>
         <RequestFailureDetails v-if="detailsOpen && loginFailure" :failure="loginFailure" :context="service + ' 로그인'" @close="detailsOpen=false" />
-        <span v-if="pendingServices.length" class="stb-hint">다른 서비스의 로그인 요청 {{ pendingServices.length }}건이 대기 중입니다.</span>
+        <span v-if="pendingServices.length" class="connection-copy">다른 서비스 로그인 {{ pendingServices.length }}건 대기 중</span>
         <template v-if="busy">
           <div class="login-prog" :class="{ manual: phase === 'manual' }"><i :style="{ width: prog + '%' }"></i></div>
           <div class="login-sub">{{ phase === 'manual'
               ? '자동 로그인이 되지 않아 수동 로그인 창을 띄웁니다 — 사내 로그인을 끝까지 완료해 주세요.'
               : '자동 로그인을 시도하는 중입니다… 실패하면 수동 로그인 창이 뜹니다.' }}</div>
         </template>
-        <button class="login-btn" :disabled="busy" @click="doLogin">{{ busy ? '로그인 진행 중…' : '다시 시도' }}</button>
-        <button class="stb-x" @click="show = false" title="이 알림 닫기">×</button>
-    </div><StatusBanner v-if="ready" :suppressed="show" /></div>`,
+        <div class="connection-actions">
+          <button class="toast-act" type="button" :disabled="busy" @click="doLogin">{{ busy ? '로그인 진행 중…' : '다시 시도' }}</button>
+          <button v-if="loginFailure" class="toast-act" type="button" @click="detailsOpen=true">상세 보기</button>
+        </div>
+      </div>
+      <button class="toast-x" type="button" @click="show = false" title="이 알림 닫기" aria-label="이 알림 닫기">×</button>
+    </div><StatusBanner v-if="ready" :suppressed="show" />`,
 };

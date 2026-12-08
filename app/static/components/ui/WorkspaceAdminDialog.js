@@ -1,4 +1,5 @@
 import { api } from "../../lib/api.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import RequestNotice from "./RequestNotice.js";
 import { userFacingFailure } from '../../lib/requestFailure.js';
 
@@ -7,7 +8,7 @@ const inputError = message => userFacingFailure(null, message, {kind:'validation
 
 export default {
   name: "WorkspaceAdminDialog",
-  components: { RequestNotice },
+  components: { DialogNoticeScope, RequestNotice },
   emits: ["close"],
   data() {
     return { tab: "wbs", revision: "", projectKey: "", tasks: [], people: [],
@@ -143,6 +144,7 @@ export default {
           <div><h2 id="workspace-admin-title">인력 · WBS 관리</h2><p>LTM의 모듈별 인력과 WBS 계획을 관리합니다.</p></div>
           <button ref="closeButton" class="wa-close" aria-label="인력 · WBS 관리 닫기" @click="$emit('close')">✕</button>
         </header>
+        <DialogNoticeScope>
         <nav class="wa-tabs" aria-label="관리 항목">
           <button :aria-pressed="tab === 'wbs'" :disabled="!!busy" @click="setTab('wbs')">WBS Tasks <span v-if="wbsDirty">· 미저장</span></button>
           <button :aria-pressed="tab === 'people'" :disabled="!!busy" @click="setTab('people')">인력 <span v-if="peopleDirty">· 미저장</span></button>
@@ -200,6 +202,7 @@ export default {
           <div><button @click="$emit('close')">닫기</button>
             <button v-if="loaded" class="wa-primary" type="submit" :form="'workspace-form-' + tab" :disabled="!!busy || !dirty">{{ busy && busy !== 'load' ? '저장 중…' : tab === 'wbs' ? 'WBS 저장' : '인력 저장' }}</button></div>
         </footer>
+        </DialogNoticeScope>
       </section>
     </div>
   </Teleport>`,

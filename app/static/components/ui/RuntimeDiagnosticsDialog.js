@@ -1,4 +1,5 @@
 import { api } from "../../lib/api.js";
+import DialogNoticeScope from './DialogNoticeScope.js';
 import { copyText } from "../../lib/ticketlink.js";
 import RequestNotice from "./RequestNotice.js";
 
@@ -16,7 +17,7 @@ const KINDS = { abnormal_exit: "비정상 종료", native_crash: "네이티브 �
 
 export default {
   name: "RuntimeDiagnosticsDialog",
-  components: { RequestNotice },
+  components: { DialogNoticeScope, RequestNotice },
   emits: ["close"],
   data: () => ({ files: [], incidents: [], records: [], windowInfo: null, selectedAt: "", localTime: "",
     truncated: false, loading: false, error: "", requestError: null, requestedAt: null, copyNotice: "", expanded: {} }),
@@ -121,6 +122,7 @@ export default {
           <p style="margin:0">최근 종료를 고르면 전후 기록을 확인하고 복사·다운로드할 수 있습니다.</p></div>
         <button class="btn" ref="closeButton" aria-label="오류 기록 닫기" style="flex-shrink:0;white-space:nowrap" @click="$emit('close')">닫기</button>
       </header>
+      <DialogNoticeScope>
       <p style="margin:0;color:var(--muted)">오류 종류와 실행 위치를 표시합니다. 티켓 본문과 인증 정보는 기록하지 않습니다.</p>
       <label v-if="incidents.length" style="display:grid;gap:6px">최근 종료
         <select v-model="selectedAt" aria-label="최근 종료" @change="load(selectedAt || undefined)" style="width:100%;min-width:0">
@@ -166,5 +168,6 @@ export default {
           </details>
         </li>
       </ol>
+      </DialogNoticeScope>
     </section></div></Teleport>`,
 };

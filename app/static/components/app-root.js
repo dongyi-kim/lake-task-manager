@@ -259,9 +259,8 @@ export default {
         <FloatingRefresh v-if="route !== 'devtools' && route !== 'confluence' && route !== 'tracking'" />
       </template>
       <TicketMenu />
-      <LoginOverlay :ready="ready" />
       <!-- 우하단 알림 스택 — 인증·다운로드 등 주요 알림이 쌓였다 사라진다(항상 존재) -->
-      <ToastStack />
+      <ToastStack><LoginOverlay :ready="ready" /></ToastStack>
       <ClipboardTicketPrompt v-if="ready && !needLogin" :jira-base="clipboardJiraBase"
                              :open-keys="[ticketKey, pageTicket]" />
       <!-- 좌하단 '+' 티켓 추가(공통) — 로그인·devtools 제외하고 어디서든 -->
