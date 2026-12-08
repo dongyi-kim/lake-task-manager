@@ -173,12 +173,20 @@ def test_failed_description_preparation_stays_read_only_and_retry_requires_new_f
       const start=method('    async startDescEdit()', '    watchDesc()', {api}).startDescEdit;
       const state={keyId:'DL-1',v:{descriptionHtml:'cached base'},descEdit:false,
         largeDescription:()=>false,watchDesc:()=>{throw new Error('failed fresh read cannot start watcher');}};
-      const first=start.call(state);pending.shift().reject(new Error('fresh unavailable'));await first;
+      const failure=Object.assign(new Error('fresh unavailable'),
+        {status:503,reason:'upstream_unavailable',detail:{requestId:'fresh-read-1'}});
+      const first=start.call(state);pending.shift().reject(failure);await first;
       assert.equal(state.descEdit,false);assert.equal(state.descPreparing,false);
-      assert.equal(state.v.descriptionHtml,'cached base');assert.equal(state.descErr,'fresh unavailable');
+      assert.equal(state.v.descriptionHtml,'cached base');assert.equal(state.descErr,failure);
+      assert.equal(state.descErr.message,'fresh unavailable');assert.equal(state.descErr.status,503);
+      assert.equal(state.descErr.reason,'upstream_unavailable');
+      assert.deepEqual(state.descErr.detail,{requestId:'fresh-read-1'});
       const retry=start.call(state);assert.equal(state.descEdit,false);assert.equal(state.descPreparing,true);
+      assert.equal(state.descErr,'','a new fresh read clears the previous failure');
       pending.shift().resolve({});await retry;
       assert.equal(state.descEdit,false,'an incomplete successful response is not a fresh body');
+      assert.equal(state.descPreparing,false);assert(state.descErr instanceof Error);
+      assert.notEqual(state.descErr,failure,'an incomplete response creates its own failure');
       assert.equal(state.v.descriptionHtml,'cached base');
     """)
 
