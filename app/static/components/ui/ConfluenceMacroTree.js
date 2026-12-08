@@ -1,7 +1,9 @@
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 export default {
+  components: {RequestNotice},
   name: "ConfluenceMacroTree", props: { descriptor: Object },
-  data() { return { branches: {}, expanded: {}, pending: {}, errors: {}, query: "", files: [], expanding:false, searching:false, searchResults:[], searchNext:null, searchError:'' }; },
+  data() { return { branches: {}, expanded: {}, pending: {}, errors: {}, loadLevels: {}, query: "", files: [], expanding:false, searching:false, searchResults:[], searchNext:null, searchError:'' }; },
   computed: {
     rows() {
       const output = [];
@@ -29,6 +31,7 @@ export default {
     },
     async load(parent, level = 0) {
       if (this.pending[parent] || !this._alive) return;
+      this.loadLevels[parent] = level;
       this.pending[parent] = true; this.errors[parent] = "";
       let start = 0; const seen = new Set(), rows = [];
       try {
@@ -48,7 +51,7 @@ export default {
           if (!this._alive) return; const id = String(item.id); if (id === parent || this.branches[id]) continue;
           this.expanded[id] = true; await this.load(id,level+1);
         }
-      } catch (error) { if (this._alive) this.errors[parent] = error.message; }
+      } catch (error) { if (this._alive) this.errors[parent] = error; }
       finally { if (this._alive) this.pending[parent] = false; }
     },
     async toggle(row) { this.expanded[row.id] = !this.expanded[row.id]; if (this.expanded[row.id] && !this.branches[row.id]) await this.load(row.id,5); },
@@ -73,16 +76,16 @@ export default {
         const rows=(data.results||[]).map(item=>item.content||item);
         this.searchResults=[...new Map([...(more?this.searchResults:[]),...rows].map(item=>[String(item.id),item])).values()];
         this.searchNext=data._links?.next ? Number(data.start||0)+Number(data.size??rows.length) : null;
-      } catch(error) { if (seq===this._searchSeq && this._alive) this.searchError=error.message; }
+      } catch(error) { if (seq===this._searchSeq && this._alive) this.searchError=error; }
       finally { if (seq===this._searchSeq && this._alive) this.searching=false; }
     },
     fileUrl(file) { const path = file._links?.download; return path ? `/api/confluence/pages/${encodeURIComponent(this.descriptor.pageId)}/file?path=${encodeURIComponent(path)}` : ""; },
   },
   template: `<div class="conf-macro-tree"><input v-if="descriptor.params.searchBox==='true'" v-model="query" @input="scheduleSearch" aria-label="트리 문서 검색" placeholder="이 트리의 문서 검색">
     <div v-if="descriptor.params.expandCollapseAll==='true'"><button class="btn" @click="expand">{{expanding?'펼치기 중단':'모두 펼치기'}}</button><button class="btn" @click="collapse">모두 접기</button></div>
-    <p v-if="searching" role="status">문서 검색 중…</p><p v-if="searchError" role="alert">{{searchError}} <button class="btn" @click="search()">검색 다시 시도</button></p>
+    <p v-if="searching" role="status">문서 검색 중…</p><RequestNotice :error="searchError" service="confluence" context="트리 문서 검색" :retry="search" :busy="searching" />
     <p v-if="loading" role="status">문서 목록을 불러오는 중…</p>
-    <p v-for="(message,parent) in errors" v-show="message" role="alert">{{message}} <button class="btn" @click="load(parent)">다시 시도</button></p>
+    <RequestNotice v-for="(error,parent) in errors" :key="parent" :error="error" service="confluence" context="하위 문서" :retry="() => load(parent,loadLevels[parent] ?? 0)" :busy="pending[parent]" :cached="!!rows.length" />
     <div v-for="row in rows" :key="row.id" class="conf-macro-tree-row" :style="{paddingLeft:(row.level*16)+'px'}"><button class="conf-fold" :aria-label="row.title+' 하위 문서'" :aria-expanded="!!expanded[row.id]" @click="toggle(row)">{{expanded[row.id]?'▾':'▸'}}</button><a :href="'#/confluence/'+row.id">{{row.title}}</a></div>
     <ul v-if="descriptor.name==='attachments'"><li v-for="file in files"><a v-if="fileUrl(file)" :href="fileUrl(file)" download>{{file.title}}</a><span v-else>{{file.title}}</span><small> v{{file.version?.number}}</small></li></ul>
     <button v-if="query.trim() && searchNext!==null" class="btn" :disabled="searching" @click="search(true)">검색 결과 더 보기</button>

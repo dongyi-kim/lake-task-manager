@@ -1,6 +1,12 @@
 // Presentation only: callers own requests, retries, draft state and mutation receipts.
 const read = (value, key) => { try { return value?.[key]; } catch (_) { return undefined; } };
 
+export function userFacingFailure(error, publicMessage, metadata = {}) {
+  return Object.assign(new Error(publicMessage, {cause: error}),
+    error && typeof error === 'object' && !Array.isArray(error) ? error : {},
+    {publicMessage, service: 'app'}, metadata);
+}
+
 export function responseFailure(body, status, fallback = 'HTTP ' + status) {
   const message = [body?.error, body?.detail, body?.message].find(value => typeof value === 'string' && value.trim());
   const error = new Error(message || fallback);
@@ -45,12 +51,14 @@ export function requestFailure(error, { service = 'jira', operation = 'read', co
   // Cancellation after a write started can still have an unknown outcome.
   if (!uncertain && !partial && (value('name') === 'AbortError' || value('cancelled') === true)) return null;
   service = String(value('service') || service || 'jira').toLowerCase();
-  const label = { jira: 'Jira', confluence: 'Confluence', app: '앱' }[service] || '서비스';
+  const label = { jira: 'Jira', confluence: 'Confluence', bitbucket: 'Bitbucket', ai: 'AI 서비스', app: '앱' }[service] || '서비스';
+  const canLogin = ['jira', 'confluence', 'bitbucket'].includes(service);
+  const publicMessage = typeof value('publicMessage') === 'string' ? value('publicMessage') : '';
   const safeRead = operation === 'read';
-  const loginRequired = status !== 403 && explicit !== 'permission' && !value('authRecovered') && !value('authRecoveryPending')
+  const loginRequired = canLogin && status !== 403 && explicit !== 'permission' && !value('authRecovered') && !value('authRecoveryPending')
     && (status === 401 || value('needLogin') === true || explicit === 'auth');
   const result = (kind, title, detail, canRetry = false, needsLogin = false) => ({
-    kind, title, detail, technical: technicalText(error), service, uncertain, canRetry, needsLogin,
+    kind, title, detail: publicMessage || detail, technical: technicalText(error), service, uncertain, canRetry, needsLogin,
   });
   const retryHint = safeRead
     ? '잠시 후 이 내용만 다시 불러올 수 있습니다.'
@@ -70,8 +78,9 @@ export function requestFailure(error, { service = 'jira', operation = 'read', co
     safeRead ? '이 내용만 다시 불러올 수 있습니다.' : '입력한 내용을 확인한 뒤 원래 제출 버튼으로 다시 진행해 주세요.', safeRead);
   if (value('authRecoveryPending') === true) return result('auth-pending', `${label} 연결을 확인하고 있습니다`,
     '연결 확인이 아직 끝나지 않았습니다. 현재 내용을 유지한 채 다른 작업을 계속할 수 있습니다.');
-  if (status === 401 || value('needLogin') === true || explicit === 'auth') return result('auth', `${label} 로그인이 필요합니다`,
-    '로그인을 완료한 뒤 작업을 계속할 수 있습니다. 작성 중인 내용과 현재 화면은 유지됩니다.', false, true);
+  if (status === 401 || value('needLogin') === true || explicit === 'auth') return result('auth', `${label} 인증을 확인해 주세요`,
+    canLogin ? '로그인을 완료한 뒤 작업을 계속할 수 있습니다. 작성 중인 내용과 현재 화면은 유지됩니다.'
+      : '해당 서비스의 연결 설정에서 인증 정보를 확인해 주세요. 작성 중인 내용은 유지됩니다.', false, canLogin);
   if (status === 408 || status === 504 || ['request_timeout', 'upstream_timeout'].includes(value('reason')))
     return result('timeout', `${label} 응답을 기다리다 시간이 초과되었습니다`, retryHint, safeRead);
   if (status === 429) return result('busy', `${label} 요청이 일시적으로 많습니다`, retryHint, safeRead);
@@ -80,11 +89,9 @@ export function requestFailure(error, { service = 'jira', operation = 'read', co
       || ['network_error', 'connection_error'].includes(value('reason')))
     return result('network', `${label}에 연결하지 못했습니다`, `네트워크 연결을 확인해 주세요. ${retryHint}`, safeRead);
   if ([400, 409, 422].includes(status) || explicit === 'validation') {
-    const message = value('message') || value('detail');
-    const detail = typeof message === 'string' && message.trim()
-      ? message.slice(0, 400) : '입력값이나 최신 원문을 확인한 뒤 원래 제출 버튼으로 다시 진행해 주세요.';
-    return result('validation', '입력한 내용이나 현재 상태를 확인해 주세요', detail);
+    return result('validation', '입력한 내용이나 현재 상태를 확인해 주세요',
+      '입력값이나 최신 원문을 확인한 뒤 원래 제출 버튼으로 다시 진행해 주세요. 자세한 원인은 상세 정보에서 확인할 수 있습니다.');
   }
   return result('unknown', '요청을 완료하지 못했습니다',
-    typeof error === 'string' ? error.slice(0, 400) : retryHint, safeRead);
+    retryHint, safeRead);
 }

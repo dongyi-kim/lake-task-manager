@@ -1,5 +1,6 @@
 import { api } from '../../lib/api.js';
 import RequestNotice from './RequestNotice.js';
+import { userFacingFailure } from '../../lib/requestFailure.js';
 import { newMutationId } from '../../lib/mutationId.js';
 import { formDraft } from '../../lib/formDraft.js';
 import { pushToast } from '../../lib/toast.js';
@@ -38,7 +39,7 @@ export default {
       if (this.busy) return;
       await this._formReady;
       if (!this.pendingPayload) {
-        if (this.action === 'clone' && !this.summaryDraft.trim()) { this.err = '새 티켓 제목을 입력해 주세요.'; return; }
+        if (this.action === 'clone' && !this.summaryDraft.trim()) { this.err = userFacingFailure(null, '새 티켓 제목을 입력해 주세요.', {kind:'validation'}); return; }
         this.createMutationId = newMutationId(this.action);
         this.pendingPayload = this.action === 'clone'
           ? { summary: this.summaryDraft.trim(), includeChildren: this.includeChildren, clientMutationId: this.createMutationId }
@@ -86,7 +87,7 @@ export default {
         <label><input type="checkbox" v-model="deleteSubtasks" :disabled="busy || !!pendingPayload">Sub-task도 함께 삭제</label>
         <p class="muted">Sub-task가 있으면 이 옵션을 선택해야 삭제할 수 있습니다. Epic에 연결된 일반 티켓은 삭제 범위에 포함되지 않습니다.</p>
       </template>
-      <RequestNotice :error="err || formDraftError" operation="write" context="티켓 작업" :busy="busy" />
+      <RequestNotice :error="err || formDraftFailure || formDraftError" operation="write" context="티켓 작업" :busy="busy" />
       <footer><span v-if="busy" role="status">{{ action === 'clone' ? '복제하고 있습니다…' : '삭제 결과를 확인하고 있습니다…' }}</span>
         <button ref="cancel" type="button" class="tb-btn" :disabled="busy" @click="close">취소</button>
         <button type="submit" class="tb-btn action-submit" :class="{danger: action === 'delete'}" :disabled="busy || !formDraftReady">

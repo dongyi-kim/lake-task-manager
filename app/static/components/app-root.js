@@ -171,7 +171,7 @@ export default {
         window.dispatchEvent(new CustomEvent("ticket-changed", { detail: { key: c.parentKey } }));
         if (r && r.cascade) this.onCascade(r.cascade);   // 조부모까지 연쇄
       } catch (e) {
-        pushToast({ kind: "error", title: "상위 전이 실패", message: (e && e.message) || "", timeout: 6000 });
+        pushToast({ kind: "error", title: "상위 전이 실패", context: '상위 티켓 상태 변경', service: 'jira', error:e });
       }
     },
     cascadeMsg(c) {
@@ -213,7 +213,7 @@ export default {
       } catch (e) {
         this.updating = false;
         pushToast({ kind: "error", title: "업데이트 시작 실패",
-                    message: (e && e.message) || "", timeout: 6000, key: "update" });
+                    context:'앱 업데이트', error:e, key: "update" });
       }
     },
     toggleTheme() {

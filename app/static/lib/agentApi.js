@@ -9,16 +9,22 @@
 // SSE 를 EventSource 로 받지 않는 이유: EventSource 는 GET 만 된다. 사용자의 발화는
 // 길고 줄바꿈이 있어 쿼리스트링에 실을 것이 못 된다 — fetch + ReadableStream 으로 POST 한다.
 
-async function post(path, body) {
+import { responseFailure } from "./requestFailure.js";
+
+async function failedResponse(response, service = "ai") {
+  let body = {};
+  try { body = await response.clone().json(); } catch (_) { /* non-JSON failure */ }
+  const error = responseFailure(body, response.status);
+  error.service = error.service || service;
+  return error;
+}
+
+async function post(path, body, service = "ai") {
   const r = await fetch(path, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {}),
   });
-  if (!r.ok) {
-    let msg = "";
-    try { const b = await r.clone().json(); msg = (b && (b.error || b.detail)) || ""; } catch (e) {}
-    throw new Error(msg || "HTTP " + r.status);
-  }
+  if (!r.ok) throw await failedResponse(r, service);
   return r.json();
 }
 
@@ -27,26 +33,18 @@ async function put(path, body) {
     method: "PUT", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {}),
   });
-  if (!r.ok) {
-    let msg = "";
-    try { const b = await r.clone().json(); msg = (b && (b.error || b.detail)) || ""; } catch (e) {}
-    throw new Error(msg || "HTTP " + r.status);
-  }
+  if (!r.ok) throw await failedResponse(r);
   return r.json();
 }
 
 async function del(path) {
   const r = await fetch(path, { method: "DELETE" });
-  if (!r.ok) {
-    let msg = "";
-    try { const b = await r.clone().json(); msg = (b && (b.error || b.detail)) || ""; } catch (e) {}
-    throw new Error(msg || "HTTP " + r.status);
-  }
+  if (!r.ok) throw await failedResponse(r);
   return r.json();
 }
 
-const getJson = (p) => fetch(p).then((r) => {
-  if (!r.ok) throw new Error("HTTP " + r.status);
+const getJson = (p) => fetch(p).then(async (r) => {
+  if (!r.ok) throw await failedResponse(r);
   return r.json();
 });
 
@@ -80,7 +78,7 @@ export const agentApi = {
   compose: (body) => post("/api/agent/compose", body),
   snapshot: (tid) => getJson("/api/agent/snapshot/" + encodeURIComponent(tid)),
   approve: (threadId, token, overrides) =>
-    post("/api/agent/approve", overrides ? { threadId, token, overrides } : { threadId, token }),
+    post("/api/agent/approve", overrides ? { threadId, token, overrides } : { threadId, token }, "jira"),
   cancel: (threadId, token) => post("/api/agent/cancel", { threadId, token }),
   // 진행 중인 턴 중단 — 스트림만 끊으면 서버는 끝까지 일한다(토큰이 계속 나간다).
   stop: (threadId) => post("/api/agent/chat/stop", { threadId }),
@@ -97,7 +95,7 @@ export const agentApi = {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body || {}), signal: ctrl.signal,
         });
-        if (!r.ok || !r.body) throw new Error("HTTP " + r.status);
+        if (!r.ok || !r.body) throw await failedResponse(r);
         const reader = r.body.getReader();
         const dec = new TextDecoder();
         let buf = "";
@@ -116,7 +114,8 @@ export const agentApi = {
         }
       } catch (e) {
         if (e && e.name === "AbortError") return;      // 사용자가 떠난 것 — 오류가 아니다
-        onEvent({ type: "error", message: (e && e.message) || "연결이 끊겼습니다" });
+        onEvent({ ...e, type: "error", name: e?.name, service: e?.service || "ai",
+          message: (e && e.message) || "연결이 끊겼습니다" });
       }
     })();
     return () => ctrl.abort();

@@ -36,6 +36,8 @@ import DueText from "./DueText.js";
 const GUIDE_HIDE_KEY = "blk.guideHidden";
 const GUIDE_W_KEY = "blk.guideW";
 const GUIDE_W_DEF = 320, GUIDE_W_MIN = 240, GUIDE_W_MAX = 560;
+const COPY_FAILURE = { kind:'error', title:'복사 실패', context:'클립보드 복사',
+  publicMessage:'복사하지 못했습니다. 브라우저의 클립보드 권한을 확인해 주세요.' };
 
 function loadFlag(k) { try { return localStorage.getItem(k) === "1"; } catch (e) { return false; } }
 function loadW(k) {
@@ -250,7 +252,7 @@ export default {
     },
     async copySource() {
       const ok = await copyText(this.src);
-      pushToast({ kind: ok ? "success" : "error", title: ok ? "입력 JSON을 복사했습니다" : "복사 실패" });
+      pushToast(ok ? { kind:'success', title:'입력 JSON을 복사했습니다' } : COPY_FAILURE);
     },
     async discardExecutionRecord() {
       if (this.busy || this.discardingRun || !this.creationRun) return;
@@ -297,7 +299,7 @@ export default {
     async copyVal(v) {
       const ok = await copyText(v);
       pushToast(ok ? { kind: "success", title: `'${v}' 복사됨`, timeout: 2500, key: "blk-val" }
-                   : { kind: "error", title: "복사 실패", timeout: 3000, key: "blk-val" });
+                   : { ...COPY_FAILURE, key: "blk-val" });
     },
 
     async copyPrompt() {
@@ -305,7 +307,7 @@ export default {
       pushToast(ok
         ? { kind: "success", icon: "📋", title: "LLM 프롬프트를 복사했습니다",
             message: "쓰던 LLM 에 붙여넣고 만들 티켓을 설명하세요.", timeout: 5000 }
-        : { kind: "error", icon: "⚠", title: "복사 실패", timeout: 5000 });
+        : COPY_FAILURE);
     },
 
     /** 1차(스키마) → 2차(서버 실값). 둘 다 통과해야 미리보기로 넘어간다. */
@@ -414,7 +416,7 @@ export default {
       const ok = await copyText(JSON.stringify({ mode: this.mode, items }, null, 2));
       pushToast(ok
         ? { kind: "success", icon: "📋", title: `실패한 ${items.length}건을 JSON 으로 복사했습니다`, timeout: 5000 }
-        : { kind: "error", icon: "⚠", title: "복사 실패", timeout: 5000 });
+        : COPY_FAILURE);
     },
     retryFailed() {
       this.showRunResult(bulkRunResult(this.creationRun));
@@ -555,7 +557,7 @@ export default {
             <div v-for="c in g.cards" :key="c._i" class="mt-card"
                  :class="{ 'blk-ok': c._st && c._st.ok === true, 'blk-ng': c._st && c._st.ok === false,
                            'blk-pending': c._st && c._st.ok === null }"
-                 :style="c._sig" :title="c._st && !c._st.ok ? c._st.error : ''">
+                 :style="c._sig">
               <PriIcon :rank="c.priRank" :name="c.pri" />
               <!-- ★ Task 화면의 그룹 안 카드에는 타입 뱃지가 없다(거기선 전부 Sub-Task 라 자명하다).
                    여기서는 다르다 — **무엇을 만드는지가 이 화면의 요점**이고, task 모드에서는
@@ -569,6 +571,9 @@ export default {
               <!-- 결과 표식 — 색만으로는 색각 차이를 못 넘는다. 글자로도 말한다. -->
               <span v-if="c._st" class="blk-mark" :class="c._st.ok === true ? 'ok' : c._st.ok === false ? 'ng' : 'warn'">
                 {{ c._st.ok === true ? '생성됨' : c._st.ok === false ? '실패' : '확인 필요' }}</span>
+              <details v-if="c._st && c._st.ok !== true" class="blk-result-details"><summary>처리 결과 상세</summary>
+                <RequestNotice :error="{...c._st,message:c._st.error,uncertain:c._st.ok === null}" context="티켓 생성 결과" operation="write" />
+              </details>
             </div>
           </div>
         </div>
@@ -576,7 +581,7 @@ export default {
 
       <!-- 오류/경고 — 접히는 목록 -->
       <div v-if="formDraftError || unboundCloseRequested" class="blk-err" role="alert">
-        {{ formDraftError }}
+        <RequestNotice :error="formDraftFailure || formDraftError" service="app" context="초안 보존" />
         <template v-if="!formDraftReady">
           <span>연결 확인 전 입력은 이 창에만 보관됩니다. 닫기 전에 JSON을 복사할 수 있습니다.</span>
           <button class="cmt-ed-btn" :disabled="draftRetrying || !formDraftError" @click="retryDraftInitialization">{{ draftRetrying ? '확인 중…' : '연결 확인 다시 시도' }}</button>

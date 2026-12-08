@@ -9,6 +9,22 @@ from support.paths import REPO_ROOT, STATIC_ROOT
 
 
 SCENARIOS = {
+    "technical_messages_are_disclosed_only_in_details": r"""
+      const {userFacingFailure}=await import(FAILURE);
+      for (const error of ['RAW_REMOTE_TRACE', {status:400,message:'RAW_REMOTE_TRACE'},new Error('RAW_REMOTE_TRACE')]) {
+        const value=requestFailure(error,{operation:'write'});
+        assert.ok(!value.detail.includes('RAW_REMOTE_TRACE'));
+        assert.match(value.technical,/RAW_REMOTE_TRACE/);
+      }
+      const value=requestFailure(userFacingFailure(new Error('RAW_STORAGE_TRACE'), '입력한 내용은 유지됩니다. 저장 공간을 확인해 주세요.'));
+      assert.match(value.detail,/저장 공간/);assert.ok(!value.detail.includes('RAW_STORAGE_TRACE'));
+      assert.match(value.technical,/RAW_STORAGE_TRACE/);
+    """,
+    "ai_authentication_requires_configuration_instead_of_jira_login": r"""
+      const value=requestFailure({status:401,service:'ai',message:'RAW_AI_CREDENTIALS'});
+      assert.equal(value.kind,'auth');assert.equal(value.needsLogin,false);
+      assert.match(value.detail,/연결 설정/);assert.ok(!value.detail.includes('RAW_AI_CREDENTIALS'));
+    """,
     "partial_reads_preserve_results_and_allow_scoped_retries": r"""
       const value=requestFailure({partial:true,status:503},{operation:'read'});
       assert.equal(value.kind,'partial'); assert.equal(value.canRetry,true);
@@ -17,7 +33,7 @@ SCENARIOS = {
       assert.equal(requestFailure({partial:true,status:401}).needsLogin,true);
     """,
     "response_evidence_survives_transport_normalization": r"""
-      const {responseFailure}=await import(FAILURE);
+      const {responseFailure,userFacingFailure}=await import(FAILURE);
       const error=responseFailure({error:'child forbidden',service:'confluence',uncertain:true,
         partial:true,created:[{key:'DL-100'}],total:2,executed:true,code:'clone_incomplete'},403);
       assert.equal(error.status,403); assert.equal(error.service,'confluence');
@@ -25,7 +41,7 @@ SCENARIOS = {
       assert.equal(error.executed,true); assert.equal(error.uncertain,true);
       assert.equal(error.partial,true); assert.equal(error.code,'clone_incomplete');
       assert.equal(responseFailure({detail:{summary:['Required']}},400).message,'HTTP 400');
-      const legacy=requestFailure('제목을 입력하세요.',{operation:'write'});
+      const legacy=requestFailure(userFacingFailure(null,'제목을 입력하세요.',{kind:'validation'}),{operation:'write'});
       assert.match(legacy.detail,/제목을 입력하세요/); assert.equal(legacy.canRetry,false);
     """,
     "permission_never_offers_login_even_with_conflicting_auth_metadata": r"""

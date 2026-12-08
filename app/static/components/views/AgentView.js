@@ -16,6 +16,8 @@ import AgentSettingsDialog from "../ui/AgentSettingsDialog.js";
 import Avatar from "../ui/Avatar.js";
 import CommentEditor from "../ui/CommentEditor.js";
 import FieldEdit from "../ui/FieldEdit.js";
+import RequestNotice from "../ui/RequestNotice.js";
+import { userFacingFailure } from "../../lib/requestFailure.js";
 import { agentApi } from "../../lib/agentApi.js";
 import { mergeEvidenceMarkdown, renderMarkdown } from "../../lib/agentMd.js";
 import { api } from "../../lib/api.js";
@@ -50,7 +52,7 @@ const EXAMPLES = [
 
 export default {
   name: "AgentView",
-  components: { AgentSettingsDialog, Avatar, CommentEditor, FieldEdit },
+  components: { RequestNotice, AgentSettingsDialog, Avatar, CommentEditor, FieldEdit },
   data() {
     return { authNote: "",
       // 좌(대화 목록)·우(초안 미리보기) 패널 — 폭 조절·접기(각자 저장). TicketDialog 와 같은 규칙.
@@ -92,6 +94,10 @@ export default {
     };
   },
   computed: {
+    setupFailure() {
+      const reason = this.reason || this.status?.llmReason;
+      return reason ? userFacingFailure(reason, "AI 연결 설정과 설치 상태를 확인해 주세요.", { service: "ai" }) : null;
+    },
     examples() { return EXAMPLES; },
     empty() { return this.turns.length === 0; },
     // 아직 thread_id 를 못 받은 새 대화는 "_new" 자리에 기록해 두고 start 에서 옮긴다.
@@ -135,7 +141,7 @@ export default {
         this.reason = p.agentReason || "";
         if (this.ready) return agentApi.status().then((s) => { this.status = s; });
       })
-      .catch((e) => { this.ready = false; this.reason = (e && e.message) || "확인 실패"; });
+      .catch((e) => { this.ready = false; this.reason = e; });
     // 답변 안의 티켓 키(`.tkt[data-key]`)는 앱 전역 위임 처리기가 잡는다(기존 모달) —
     // 우측 패널은 **생성 중인 초안**의 미리보기 전용이다(사용자 정정).
   },
@@ -152,6 +158,15 @@ export default {
     });
   },
   methods: {
+    failureFor(value, service = "ai") {
+      // Keep this plain and serializable so saved conversations retain failure metadata.
+      const source = { ...(typeof value === "object" ? value : {}),
+        ...(value?.error && typeof value.error === "object" ? value.error : {}) };
+      return { ...source, name: value?.name,
+        message: source.message || (typeof source.error === "string" ? source.error : "")
+          || value?.message || (typeof value === "string" ? value : "요청 실패"),
+        service: source.service || service };
+    },
     // ── 패널 폭 조절·접기 (TicketDialog 의 spine/timeline 과 같은 규칙) ──────
     setNavHidden(v) { this.navHidden = v; saveLS(NAV_HIDE_KEY, v ? "1" : "0"); },
     setSideHidden(v) { this.sideHidden = v; saveLS(SIDE_HIDE_KEY, v ? "1" : "0"); },
@@ -303,7 +318,7 @@ export default {
       this.turns.push({ who: "user", text, html: html || "" });
       const turn = { who: "agent", text: "", trace: [], evidence: [], docs: [],
                      questions: [], assignments: [], review: {}, pending: null, result: null,
-                     usage: null,
+                     usage: null, failure: null, actionFailure: null,
                      debug: { startedAt: new Date().toISOString(), finishedAt: "",
                               tokenChars: 0, events: [], plan: [], error: "" } };
       this.turns.push(turn);
@@ -422,12 +437,13 @@ export default {
             settle();
             this.saveConvo(myTid, myTurns);
           } else if (ev.type === "error") {
-            turn.text = "문제가 생겼습니다 — " + (ev.message || "알 수 없는 오류");
+            turn.failure = this.failureFor(ev);
             settle();
             this.saveConvo(myTid, myTurns);
           } else if (ev.type === "final") {
             Object.assign(turn, {
-              text: ev.reply || "(답변이 비어 있습니다)",
+              text: ev.error ? turn.text : (ev.reply || turn.text || (turn.failure ? "" : "(답변이 비어 있습니다)")),
+              failure: ev.error ? this.failureFor(ev) : turn.failure || null,
               trace: ev.trace || [], evidence: ev.evidence || [],
               docs: ev.related_docs || [], questions: ev.questions || [],
               questionReceipt: ev.questionReceipt || null,
@@ -438,7 +454,6 @@ export default {
             });
             settle();
             this.saveConvo(myTid, myTurns);
-            if (ev.error) pushToast({ kind: "error", title: ev.error, key: "agent-err" });
             if (!active()) {
               // 다른 대화를 보는 중에 끝났다 — 데이터는 저장됐고, 알림으로만 알린다.
               pushToast({ kind: "success", key: "agent-done-bg",
@@ -526,8 +541,9 @@ export default {
       const p = this.pending;
       if (!p || this.approving) return;
       this.approving = true;
+      const last = this.turns[this.turns.length - 1];
+      if (last) last.actionFailure = null;
       try {
-        const last = this.turns[this.turns.length - 1];
         const ov = Object.assign({}, last ? this.assigneeOverrides(last) : null);
         const ed = last ? this.editOverrides(last) : { items: {}, children: {} };
         if (Object.keys(ed.items).length) ov.items = ed.items;
@@ -535,25 +551,28 @@ export default {
         const r = await agentApi.approve(this.threadId, p.token,
                                          Object.keys(ov).length ? ov : null);
         if (r && r.ok === false && r.error) {       // 담당자 검증 실패 등 — 카드는 살아 있다
-          pushToast({ kind: "error", key: "agent-made", title: r.error });
+          last.actionFailure = this.failureFor(r, "jira");
           return;
         }
         last.pending = null;                        // 카드를 닫는다 — 두 번 눌리면 안 된다
         this.turns.push({ who: "agent", text: r.reply || "", trace: r.trace || [],
                           evidence: [], docs: [], questions: [], assignments: [],
-                          review: {}, pending: null, result: r.result || null });
+                          review: {}, pending: null, result: r.result || null,
+                          actionFailure: r.error ? this.failureFor(r, "jira") : null });
         const made = ((r.result || {}).created || []).length + ((r.result || {}).updated || []).length;
         const bad = ((r.result || {}).failed || []).length;
         if (made) {
           pushToast({ kind: bad ? "error" : "success", key: "agent-made",
+                      context: '티켓 반영', service: 'jira', error: bad ? {partial:true,result:r.result} : null,
+                      publicMessage: `${made}건 반영했습니다` + (bad ? ` · 실패 ${bad}건. 완료된 항목을 유지하고 실패한 항목만 확인해 주세요.` : ''),
                       title: `${made}건 반영했습니다` + (bad ? ` · 실패 ${bad}건` : "") });
         } else {
           pushToast({ kind: "error", key: "agent-made",
-                      title: r.error || "만들어진 티켓이 없습니다" });
+                      context: '티켓 반영', service: 'jira', error: {result:r.result}, publicMessage: '만들어진 티켓이 없습니다. 처리 결과를 확인해 주세요.',
+                      title: "만들어진 티켓이 없습니다" });
         }
       } catch (e) {
-        pushToast({ kind: "error", key: "agent-made",
-                    title: (e && e.message) || "생성에 실패했습니다" });
+        if (last) last.actionFailure = this.failureFor(e, "jira");
       } finally {
         this.approving = false;
         this.$nextTick(this.scroll);
@@ -728,7 +747,8 @@ export default {
         await navigator.clipboard.writeText(text);
         pushToast({ kind: "success", key: "agent-export", title: "대화를 클립보드에 복사했습니다" });
       } catch (e) {
-        pushToast({ kind: "error", key: "agent-export", title: "복사 실패 — 브라우저 권한을 확인하세요" });
+        pushToast({ kind: "error", key: "agent-export", context: '대화 복사', error: e,
+          publicMessage: '대화를 복사하지 못했습니다. 브라우저의 클립보드 권한을 확인해 주세요.', title: "복사 실패" });
       }
     },
 

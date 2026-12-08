@@ -2,7 +2,8 @@
 const COMMENT_EDITOR_TEMPLATE = `
   <div class="cmt-editor" :class="{ maximized, 'drag-over': dragOver }"
        @dragenter="onDragEnter" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDropFiles">
-    <div v-if="loadErr" class="cmt-ed-err">{{ loadErr }}
+    <div v-if="loadErr">
+      <RequestNotice :error="loadErr" service="app" context="에디터 준비" />
       <button class="cmt-ed-btn" @click="$emit('cancel')">닫기</button>
     </div>
     <template v-else>
@@ -100,7 +101,7 @@ const COMMENT_EDITOR_TEMPLATE = `
                   title="AI 자동완성 — 지금 쓰는 글을 이어 쓰거나 새로 초안을 만든다">AI<span class="tb-ai-spark" aria-hidden="true">✨</span></button>
           <span v-if="aiOpen" class="ai-pop" :style="aiPopStyle" @click.stop @keydown.esc="aiOpen=false">
             <template v-if="aiReady === false">
-              <span class="ai-err">AI 를 쓸 수 없습니다 — {{ aiWhy || 'LLM 연결이 설정되지 않았습니다.' }}</span>
+              <RequestNotice :error="aiWhy" service="ai" context="AI 연결 설정" operation="write" />
               <span class="ai-row">
                 <span class="ai-hint">키를 등록하면 바로 쓸 수 있습니다</span>
                 <button type="button" class="cmt-ed-btn ghost" @click="aiOpen=false">닫기</button>
@@ -120,7 +121,7 @@ const COMMENT_EDITOR_TEMPLATE = `
               <input type="checkbox" v-model="aiReplace"> 전체 교체 (끄면 커서 위치에 이어쓰기)
             </label>
             <span v-if="aiAsk" class="ai-ask">{{ aiAsk }}</span>
-            <span v-if="aiErr" class="ai-err">{{ aiErr }}</span>
+            <RequestNotice v-if="aiErr" :error="aiErr" service="ai" context="AI 초안 생성" operation="write" />
             <span class="ai-row">
               <span class="ai-hint">Enter 로 생성 · Ctrl+Z 로 되돌리기</span>
               <button type="button" class="cmt-ed-btn ghost" @click="aiOpen=false">취소</button>
@@ -178,7 +179,7 @@ const COMMENT_EDITOR_TEMPLATE = `
         <button type="button" class="tb-b tb-ic tb-del" @click="tTableDel" title="표 삭제">
           <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1"/><path d="M2.5 6.5h11M6.5 2.5v11"/><path d="M10 10l3.5 3.5M13.5 10L10 13.5"/></svg></button>
       </div>
-      <div v-if="draftError" class="cmt-ed-msg" role="alert">{{ draftError }}</div>
+      <RequestNotice v-if="draftError || draftFailure" :error="draftFailure || draftError" service="app" context="초안" operation="write" />
       <div v-if="draftConflict" class="cmt-restored">
         <span>서버 내용이 변경되었습니다. 저장된 초안을 복원할까요?</span>
         <button type="button" class="cmt-ed-btn" @click="restoreConflictingDraft">초안 복원</button>

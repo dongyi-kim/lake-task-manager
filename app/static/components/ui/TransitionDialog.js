@@ -16,6 +16,7 @@
 //     그 안에 들어 있어, 밖에서 다시 짜면 반드시 어긋난다.
 import { api } from "../../lib/api.js";
 import RequestNotice from './RequestNotice.js';
+import { userFacingFailure } from '../../lib/requestFailure.js';
 import Avatar from "./Avatar.js";
 import CommentEditor from "./CommentEditor.js";
 import { fromBackdrop } from "../../lib/backdrop.js";
@@ -140,7 +141,7 @@ export default {
         + ":" + String(this.transition.id || "");
     },
     async closeGuarded() {
-      if (this.busy) { this.err = "전환 처리 중에는 창을 닫을 수 없습니다."; return; }
+      if (this.busy) { this.err = userFacingFailure(null, '전환 결과를 확인하고 있습니다. 다른 작업은 계속 사용할 수 있습니다.'); return; }
       await this.preserveAndClose();
     },
     /** 담당자 입력이 있는 전이는 현재 티켓 담당자를 기본값으로 쓴다. ticketBadge는 카드·메뉴가
@@ -313,7 +314,7 @@ export default {
       </div>
 
       <div class="trx-f2">
-        <span v-if="formDraftError" class="trx-err" role="alert">{{ formDraftError }}</span>
+        <RequestNotice :error="formDraftFailure || formDraftError" service="app" context="초안 보존" />
         <RequestNotice v-if="err" :error="err" operation="write" context="상태 변경" :busy="busy" />
         <span v-else-if="problems.length" class="trx-need">입력 필요: {{ problems.join(' · ') }}</span>
         <button class="trx-cancel" :disabled="busy || !!transitionMutationId" @click="discardFormDraft">초안 삭제</button>

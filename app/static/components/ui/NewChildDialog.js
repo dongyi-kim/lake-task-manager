@@ -10,6 +10,7 @@
 // 필수(제목·우선순위·타입)는 비워 둔 채 연다. 기한/컴포넌트는 상위 것을 물려받는다.
 import { api } from "../../lib/api.js";
 import RequestNotice from './RequestNotice.js';
+import { userFacingFailure } from '../../lib/requestFailure.js';
 import Avatar from "./Avatar.js";
 import TypeBadge from "./TypeBadge.js";
 import FieldEdit from "./FieldEdit.js";
@@ -247,7 +248,7 @@ export default {
     },
     async submit() {
       if (!this.formDraftReady || !this.canCreate || this.busy) return;
-      if (this.$refs.ded && !this.$refs.ded.ready) { this.err = "에디터 준비 후 다시 시도해 주세요."; return; }
+      if (this.$refs.ded && !this.$refs.ded.ready) { this.err = userFacingFailure(null, '에디터 준비 후 다시 시도해 주세요.', {kind:'validation'}); return; }
       this.busy = true; this.err = "";
       try {
         const wantDesc = this.$refs.ded && !this.$refs.ded.isBlank();
@@ -420,7 +421,7 @@ export default {
       </div>
     </div>
 
-    <div v-if="formDraftError" class="tkt-cmt-err" role="alert">{{ formDraftError }}<button @click="restoreFormDraft">다시 시도</button></div>
+    <RequestNotice :error="formDraftFailure || formDraftError" service="app" context="초안 보존" :retry="restoreFormDraft" />
     <div v-if="createdKey" class="nk-hint">{{ createdKey }} 생성됨 · 남은 설명과 첨부를 저장합니다.</div>
     <div v-if="formDraftRestored" class="nk-hint">작성 중이던 초안을 복원했습니다.</div>
     <RequestNotice :error="err" operation="write" context="티켓 생성" :busy="busy" />

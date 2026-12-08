@@ -1,9 +1,11 @@
 import { api } from "../../lib/api.js";
+import RequestNotice from './RequestNotice.js';
 import { CONFLUENCE_MACROS, macroDefinition, macroDefaults } from "../../lib/confluenceMacros.js";
 export default {
+  components: {RequestNotice},
   props: { initial: Object, editing: Boolean }, emits: ["apply", "close"],
   data() { return { name: this.initial.name || "expand", config: { ...JSON.parse(JSON.stringify(this.initial.config || {})), params: { ...macroDefaults(this.initial.name || "expand"), ...this.initial.config?.params } },
-    query: "", results: [], searching: false, error: "", next: null, definitions: CONFLUENCE_MACROS }; },
+    query: "", results: [], searching: false, error: "", requestError: null, next: null, definitions: CONFLUENCE_MACROS }; },
   computed: { definition() { return macroDefinition(this.name); }, fields() { return this.definition?.fields || []; } },
   mounted() { this._previousFocus = document.activeElement; this.config.params = { ...macroDefaults(this.name), ...this.config.params }; this.$nextTick(() => this.$el.querySelector('button')?.focus()); },
   beforeUnmount() { this._seq = (this._seq || 0) + 1; clearTimeout(this._timer); this._previousFocus?.focus(); },
@@ -17,7 +19,7 @@ export default {
     change() { this.config = { params: macroDefaults(this.name) }; this.results = []; this.query = ""; },
     schedule() { clearTimeout(this._timer); this._seq = (this._seq || 0) + 1; this.results = []; this.searching = !!this.query.trim(); this._timer = setTimeout(() => this.search(), 250); },
     async search(more = false) {
-      const seq = this._seq = (this._seq || 0) + 1; this.error = "";
+      const seq = this._seq = (this._seq || 0) + 1; this.error = ""; this.requestError = null;
       if (!this.query.trim()) { this.searching = false; return; }
       this.searching = true;
       try { const data = await api.confluenceSearch(this.query, "", more ? this.next : 0);
@@ -25,7 +27,7 @@ export default {
         const rows = (data.results || []).map(row => row.content || row);
         this.results = more ? [...this.results, ...rows] : rows;
         this.next = data._links?.next ? Number(data.start || 0) + Number(data.size ?? rows.length) : null;
-      } catch (error) { if (seq === this._seq) this.error = error.message; }
+      } catch (error) { if (seq === this._seq) this.requestError = error; }
       finally { if (seq === this._seq) this.searching = false; }
     },
     pick(row) { this.config.reference = { id: String(row.id), title: row.title, space: row.space?.key }; this.results = []; this.query = ""; },
@@ -55,7 +57,8 @@ export default {
       <p v-else-if="definition.optionalPage" class="conf-muted">문서를 선택하지 않으면 현재 문서와 시작 위치 설정을 사용합니다.</p>
       <p v-if="searching" role="status">문서 검색 중…</p><button v-for="row in results" class="conf-macro-result" @click="pick(row)">{{row.title}} <small>{{row.space?.key}}</small></button>
       <button v-if="next !== null && results.length" class="btn" :disabled="searching" @click="search(true)">검색 결과 더 보기</button>
-    </div></template><p v-if="error" role="alert" class="conf-error">{{error}}</p>
+    </div></template><RequestNotice :error="requestError" service="confluence" context="참조 문서 검색" :retry="search" :busy="searching" />
+    <p v-if="error" role="alert" class="conf-error">{{error}}</p>
     <footer><button class="btn" @click="$emit('close')">취소</button><button v-if="definition" class="btn primary" @click="apply">{{editing ? '적용' : '삽입'}}</button></footer>
   </section></div>`,
 };

@@ -64,7 +64,8 @@ export default {
         const { ok, url } = await copyTicketLink(key);
         pushToast(ok
           ? { kind: "success", icon: "📋", title: "링크 복사됨", message: url, timeout: 5000 }
-          : { kind: "error", icon: "⚠", title: "복사 실패", message: url, timeout: 7000 });
+          : { kind: "error", icon: "⚠", title: "복사 실패", message: url, context:'티켓 링크 복사',
+              publicMessage:'티켓 링크를 복사하지 못했습니다. 브라우저의 클립보드 권한을 확인해 주세요.' });
       }
       window.dispatchEvent(new CustomEvent("lake-open-ticket", { detail: { key } }));
     },

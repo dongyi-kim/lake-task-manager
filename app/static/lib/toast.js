@@ -5,6 +5,8 @@
 //
 // toast: { kind:'info'|'success'|'error', icon?:'⬇', title, message?, timeout?(ms, 0=수동만), key? }
 //   key 를 주면 같은 종류 알림이 중복으로 쌓이지 않는다(예: 반복되는 인증 완료).
+// Error toasts accept context, error (structured metadata), service and publicMessage.
+// Only UI-authored publicMessage is shown directly; title/message/error diagnostics stay in details.
 export function pushToast(toast) {
   try {
     window.dispatchEvent(new CustomEvent("lake-toast", { detail: toast || {} }));

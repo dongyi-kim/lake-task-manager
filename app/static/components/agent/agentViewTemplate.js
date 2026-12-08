@@ -4,7 +4,7 @@ const AGENT_VIEW_TEMPLATE = `
     <!-- 못 쓰는 상태를 숨기지 않는다 — 왜 안 되는지 알아야 고친다 -->
     <div v-if="ready === false" class="agent-off">
       <h2>AI 에이전트가 켜져 있지 않습니다</h2>
-      <p>{{ reason || '설정을 확인하세요.' }}</p>
+      <RequestNotice :error="setupFailure" service="ai" context="AI 에이전트" operation="write" />
       <p class="hint">앱을 다시 시작하면 설치가 이어집니다. 그래도 같으면 <code>run.bat setup</code>.<br>
          설치가 끝나면 우상단 <b>설정 → AI 에이전트</b> 에서 키를 넣으세요.</p>
     </div>
@@ -100,9 +100,11 @@ const AGENT_VIEW_TEMPLATE = `
             </div>
             <!-- 응답 중이 아닌데 본문이 비었다 = 중단됐거나 새로고침으로 끊겼다.
                  '…'만 계속 떠 있으면 멈춘 건지 모른다(사용자 지적). -->
-            <div v-else class="agent-stalled">
+            <div v-else-if="!t.failure" class="agent-stalled">
               ⏹ 응답이 이어지지 않았습니다 (중단 또는 연결 끊김) — 다시 물어보시면 이어서 진행합니다.
             </div>
+            <RequestNotice :error="t.failure" service="ai" context="AI 응답" operation="write" />
+            <RequestNotice :error="t.actionFailure" service="jira" context="승인한 작업" operation="write" />
 
             <!-- 비용 — 질문 하나로 보이지만 안에서 LLM 을 예닐곱 번 부른다.
                  숫자를 봐야 "이건 비싼 질문이었다"를 알고 다음에 다르게 묻는다. -->
@@ -123,7 +125,7 @@ const AGENT_VIEW_TEMPLATE = `
             </div>
             <div v-if="t.result && (t.result.failed || []).length" class="agent-failed">
               <div class="agent-ev-h">실패</div>
-              <div v-for="(f, i) in t.result.failed" :key="i">{{ f.summary }} — {{ f.error }}</div>
+              <div v-for="(f, i) in t.result.failed" :key="i"><b>{{ f.summary }}</b><RequestNotice :error="failureFor(f, 'jira')" service="jira" context="작업 결과" operation="write" /></div>
             </div>
 
             <!-- 되묻기 폼 — 질문을 타이핑 대신 버튼·자동완성으로 답한다.
@@ -424,8 +426,7 @@ const AGENT_VIEW_TEMPLATE = `
       <!-- LLM 연결값이 없으면 입력창 대신 안내+[설정] — 눌러 보고 나서야 에러로 아는 것보다
            먼저 말해 주는 것이 낫다. 설정을 닫으면 상태를 다시 확인해 입력창이 살아난다. -->
       <div v-if="status && status.llmReady === false" class="agent-input agent-llmoff">
-        <span class="agent-llmoff-msg">⚠ AI 를 쓸 수 없습니다 — {{ status.llmReason || 'LLM 연결이 설정되지 않았습니다.' }}
-          <b>연결 확인된 LLM API 가 하나 이상 필요합니다.</b></span>
+        <RequestNotice :error="setupFailure" service="ai" context="AI 연결 설정" operation="write" />
         <button class="agent-llmoff-btn" @click="settingsOpen = true">설정</button>
       </div>
       <div v-else class="agent-input agent-input-rich" @keydown.capture="onRichKey">

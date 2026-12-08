@@ -3,6 +3,7 @@ import { resolveDraftKey } from "../../lib/draftIdentity.js";
 import { newMutationId } from "../../lib/mutationId.js";
 import { pushToast } from "../../lib/toast.js";
 import { api } from "../../lib/api.js";
+import { userFacingFailure } from '../../lib/requestFailure.js';
 
 export const editorDraftMethods = {
     draftKey() { return this._resolvedDraftKey || null; },
@@ -43,14 +44,17 @@ export const editorDraftMethods = {
         else await saveDraft(k, record);
       })();
       this._draftWrite = write;
-      try { await write; this.draftError = ""; return true; }
+      try { await write; this.draftError = ""; this.draftFailure = null; return true; }
       catch (error) { this.reportDraftError(error); return false; }
       finally { if (this._draftWrite === write) this._draftWrite = null; }
     },
     reportDraftError(error) {
-      this.draftError = "초안 저장/복원 실패: " + ((error && error.message) || error);
-      if (!this._draftWarned) {
-        pushToast({ kind: "error", title: "초안 보존 확인 필요", message: this.draftError });
+      this.draftError = "초안을 저장하거나 복원하지 못했습니다. 입력한 내용을 유지하고 브라우저 저장 공간을 확인해 주세요.";
+      this.draftFailure = userFacingFailure(error, this.draftError);
+      // The editor already shows the failure beside the draft. Notify globally only
+      // when an in-flight save fails after that editor has left the screen.
+      if (this._dead && !this._draftWarned) {
+        pushToast({ kind: "error", title: "초안 보존 확인 필요", context: '초안 보존', error: this.draftFailure });
         this._draftWarned = true;
       }
     },
