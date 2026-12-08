@@ -97,7 +97,8 @@
 /* ── 티켓 우클릭 메뉴 ───────────────────────────────────────────────────────
    드래그 대신 메뉴를 쓰는 이유는 TicketMenu.js 주석 참고 — 요약하면 "놓을 수 있는 칸" 이
    티켓마다 다르므로, 가능한 것만 보여 주는 편이 정직하다. */
-.tkmenu { position: fixed; z-index: 9500; min-width: 200px; padding: 5px;
+.tkmenu { position: fixed; z-index: 9500; width: max-content; min-width: min(200px, calc(100vw - 16px));
+  max-width: min(360px, calc(100vw - 16px)); padding: 5px; overflow-wrap: anywhere; overscroll-behavior: contain;
   background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
   box-shadow: 0 8px 28px rgba(0,0,0,.20), 0 1px 3px rgba(0,0,0,.10); }
 .tkm-h { font-family: ui-monospace, Consolas, monospace; font-size: 10.5px; font-weight: 700;
@@ -121,7 +122,7 @@
    늘린 만큼 스크롤이 생겨 늘린 보람이 없다. 화면 높이에 닿으면 그때부터 본문이 스크롤한다. */
 .trx { width: min(460px, calc(100vw - 32px)); background: var(--panel);
   border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
-  display: flex; flex-direction: column; max-height: 92vh;
+  display: flex; flex-direction: column; max-height: 92vh; max-height: 92dvh;
   box-shadow: 0 18px 50px rgba(0,0,0,.30); }
 .trx-h, .trx-f2 { flex: none; }
 .trx-h { display: flex; align-items: center; gap: 8px; padding: 12px 14px;
@@ -129,7 +130,8 @@
 .trx-key { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--accent); }
 .trx-x { margin-left: auto; border: 0; background: none; font-size: 19px; line-height: 1;
   color: var(--muted-2); cursor: pointer; }
-.trx-b { padding: 12px 14px; display: flex; flex-direction: column; gap: 13px; }
+.trx-b { padding: 12px 14px; display: flex; flex-direction: column; gap: 13px;
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .trx-f { display: flex; flex-direction: column; gap: 5px; }
 .trx-l { font-size: 11px; font-weight: 700; color: var(--muted); }
 .trx-l i { font-style: normal; color: var(--today); font-size: 10px; margin-left: 3px; }
@@ -156,16 +158,18 @@
 .trx-drop button:hover { background: var(--panel-2); }
 .trx-drop em { margin-left: auto; font-style: normal; font-size: 10px; color: var(--muted-2); }
 .trx-block { margin: 12px 14px; padding: 10px 12px; font-size: 12px; color: var(--text);
+  min-height: 0; overflow: auto;
   background: color-mix(in srgb, var(--today) 8%, transparent); border-radius: 9px;
   border: 1px solid color-mix(in srgb, var(--today) 30%, var(--border)); }
-.trx-f2 { display: flex; align-items: center; gap: 8px; padding: 11px 14px;
+.trx-f2 { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 11px 14px;
   border-top: 1px solid var(--border); background: var(--panel-2); }
 .trx-err { font-size: 11.5px; color: var(--today); flex: 1 1 auto; }
-.trx-need { font-size: 11.5px; color: var(--muted-2); flex: 1 1 auto; }
+.trx-need { font-size: 11.5px; color: var(--muted-2); flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .trx-cancel, .trx-ok { border-radius: 8px; font: inherit; font-size: 12.5px; font-weight: 600;
   padding: 6px 12px; cursor: pointer; margin-left: auto; }
 .trx-cancel { margin-left: auto; border: 1px solid var(--border); background: var(--panel); color: var(--muted); }
-.trx-ok { margin-left: 0; border: 1px solid var(--accent); background: var(--accent); color: #fff; }
+.trx-ok { margin-left: 0; border: 1px solid var(--accent); background: var(--accent); color: #fff;
+  max-width: 100%; overflow-wrap: anywhere; }
 .trx-ok:disabled { opacity: .5; cursor: not-allowed; }
 
 /* 담당자 — 고른 사람은 칩(노드)으로 남는다. 사진이 이름보다 먼저 잡히므로 아바타를 크게 둔다. */
@@ -191,7 +195,7 @@
    순서는 '자주 쓰는 것' 이 아니라 **되돌리기 쉬운 것** 부터다 —
    담당자(쉬움) → 상태·삭제(무겁거나 못 되돌림) → 편의(아무것도 안 바꿈).
    파괴적인 항목이 손가락 먼저 가는 자리에 있으면 안 된다. */
-.tkmenu { max-height: min(80vh, 560px); overflow: auto; }
+.tkmenu { max-height: min(80vh, 560px, calc(100vh - 16px)); overflow: auto; }
 .tkm-h { display: flex; align-items: center; gap: 7px; }
 .tkm-st { margin-left: auto; font-size: 10px; font-weight: 600; color: var(--muted-2);
   font-family: inherit; }

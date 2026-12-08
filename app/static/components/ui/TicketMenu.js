@@ -23,7 +23,7 @@ export default {
   name: "TicketMenu",
   components: { RequestNotice, Avatar, NewChildDialog, TransitionDialog, UserPickDialog, TicketActionDialog },
   data() {
-    return { open: false, x: 0, y: 0, key: "", info: null, err: "",
+    return { open: false, x: 0, y: 0, menuWidth: null, menuHeight: null, key: "", info: null, err: "",
              picked: null, pickUser: false, addChild: false, action: "", busy: "", errorOperation: 'read' };
   },
   computed: {
@@ -44,7 +44,20 @@ export default {
      *  Jira 로 떠나려는 게 아니다(Jira 로 가려면 복사한 링크를 쓰면 된다). */
     appUrl() { return location.origin + "/browse/" + encodeURIComponent(this.key); },
   },
+  watch: {
+    open(value) {
+      this._menuResize?.disconnect();
+      if (value) this.$nextTick(() => {
+        if (this.open && this.$refs.menu) this._menuResize?.observe(this.$refs.menu);
+      });
+    },
+  },
   mounted() {
+    this._menuResize = new ResizeObserver(() => this.fitMenu());
+    this._fitOnViewport = () => this.fitMenu();
+    window.addEventListener('resize', this._fitOnViewport);
+    window.visualViewport?.addEventListener('resize', this._fitOnViewport);
+    window.visualViewport?.addEventListener('scroll', this._fitOnViewport);
     document.addEventListener("contextmenu", this._onCtx = (e) => {
       const a = e.target.closest && e.target.closest(".tkt[data-key]");
       if (!a) return;                       // 티켓 위가 아니면 브라우저 기본 메뉴를 그대로 둔다
@@ -62,17 +75,33 @@ export default {
     });
   },
   unmounted() {
+    this._menuResize?.disconnect();
+    window.removeEventListener('resize', this._fitOnViewport);
+    window.visualViewport?.removeEventListener('resize', this._fitOnViewport);
+    window.visualViewport?.removeEventListener('scroll', this._fitOnViewport);
     document.removeEventListener("contextmenu", this._onCtx);
     document.removeEventListener("click", this._onDoc);
     document.removeEventListener("keydown", this._onEsc);
   },
   methods: {
     fitMenu() {
+      if (!this.open) return;
       this.$nextTick(() => {
-        const box = this.$refs.menu?.getBoundingClientRect();
-        if (!box || !this.open) return;
-        this.x = Math.max(8, Math.min(this.x, window.innerWidth - box.width - 8));
-        this.y = Math.max(8, Math.min(this.y, window.innerHeight - box.height - 8));
+        const menu = this.$refs.menu;
+        if (!menu || !this.open) return;
+        const viewport = window.visualViewport;
+        const left = viewport?.offsetLeft || 0, top = viewport?.offsetTop || 0;
+        const width = viewport?.width || window.innerWidth;
+        const height = viewport?.height || window.innerHeight;
+        this.menuWidth = Math.max(0, Math.min(360, width - 16));
+        this.menuHeight = Math.max(0, Math.min(560, height * .8, height - 16));
+        // Measure after the viewport constraints apply, including zoom/keyboard changes.
+        this.$nextTick(() => {
+          if (!this.open || this.$refs.menu !== menu) return;
+          const box = menu.getBoundingClientRect();
+          this.x = Math.max(left + 8, Math.min(this.x, left + width - box.width - 8));
+          this.y = Math.max(top + 8, Math.min(this.y, top + height - box.height - 8));
+        });
       });
     },
     stLabel(s) { return statusLabel(s); },
@@ -84,9 +113,7 @@ export default {
     },
     openAt(x, y, key) {
       const sequence = this._sequence = (this._sequence || 0) + 1;
-      // 화면 밖으로 나가지 않게 — 아래/오른쪽 끝에서 열면 메뉴가 잘린다.
-      this.x = Math.min(x, window.innerWidth - 250);
-      this.y = Math.min(y, Math.max(8, window.innerHeight - 330));
+      this.x = x; this.y = y;
       this.key = key; this.open = true; this.info = null; this.err = ""; this.busy = "";
       this.errorOperation = 'read';
       this.pickUser = false; this.picked = null; this.addChild = false;
@@ -135,7 +162,10 @@ export default {
   },
   template: `
   <div>
-    <div v-if="open" ref="menu" class="tkmenu" :style="{ left: x + 'px', top: y + 'px' }" @click.stop>
+    <div v-if="open" ref="menu" class="tkmenu"
+         :style="{ left: x + 'px', top: y + 'px', maxWidth: menuWidth === null ? null : menuWidth + 'px',
+                   minWidth: menuWidth === null ? null : Math.min(200, menuWidth) + 'px',
+                   maxHeight: menuHeight === null ? null : menuHeight + 'px' }" @click.stop>
       <div class="tkm-h">
         <b>{{ key }}</b>
         <span v-if="info && info.status" class="tkm-st">{{ stLabel(info.status) }}</span>
