@@ -19,7 +19,9 @@ const controlPool = new RequestPool(2);
 // Six HTTP/1 connections: four payloads, one auth/refresh and one fast
 // management request. Metadata and edit reads also consume the payload budget.
 const fastManagement = new PriorityControls();
-const authNetworkPool = new RequestPool(1);
+// Quit/restart can take the auth/refresh connection even when a login response
+// holds the other management connection. Only safe probes/refreshes are preempted.
+const recoveryControls = new PriorityControls();
 const payloadNetworkPool = new RequestPool(4);
 const businessNetworkPool = new RequestPool(2);
 const writeNetworkPool = new RequestPool(1);
@@ -27,6 +29,7 @@ const editReadPool = new RequestPool(1);
 const refreshReadPool = new RequestPool(2);
 const fastManagementPath = path => /^\/api\/(?:login|status|update|health\/live|app\/(?:open|quit|update-restart|rev))\/?(?:\?|$)/.test(path);
 const slowManagementPath = path => /^\/api\/(?:auth\/|refresh\/?(?:\?|$))/.test(path);
+const lifecyclePath = path => /^\/api\/app\/(?:quit|update-restart)\/?(?:\?|$)/.test(path);
 const editReadPath = path => /^\/api\/ticket\/[^/?]+\/(?:editmeta|menu)(?:\?|$)/.test(path)
   || /^\/api\/ticket\/[^/?]+\?fresh=1(?:&|$)/.test(path);
 
@@ -36,6 +39,9 @@ const authRecovery = createAuthRecovery({
   recovered: () => window.dispatchEvent(new CustomEvent("auth-ok")),
 });
 const authControlPath = path => /^\/api\/(?:auth\/|login(?:[/?]|$)|status(?:[/?]|$))/.test(path);
+class ResumeAfterAuth extends Error {
+  constructor(generation) { super('Authentication recovery pending'); this.generation = generation; }
+}
 const trackingControlPath = (path, method) => {
   const [pathname, query = ''] = String(path).split('?',2);
   if (method === 'GET') return /^\/api\/tracking\/runs\/[^/]+\/status\/?$/.test(pathname)
@@ -64,7 +70,7 @@ async function fetchWithAuth(path, options, waitForRecovery = fn => fn()) {
     || (path === '/api/refresh' && options.method === 'POST');
   for (let attempt = 0; ; attempt++) {
     const generation = authRecovery.generation;
-    const response = await fetch(path, options);
+    const response = await withinRequest(fetch(path, options), options.signal);
     if (response.status !== 401) return response;
     let b = {};
     try { b = await withinRequest(response.clone().json(), options.signal); }
@@ -77,6 +83,9 @@ async function fetchWithAuth(path, options, waitForRecovery = fn => fn()) {
     let recovery = null;
     if (b.needLogin && !authControlPath(path)) {
       if (safe) {
+        // Refresh owns the preemptible control connection. Release its outer lease
+        // before waiting for the probe that must use that same connection.
+        if (path === '/api/refresh') throw new ResumeAfterAuth(generation);
         await waitForRecovery(async () => {
           if (attempt) {
             let timer;
@@ -108,11 +117,20 @@ function withinRequest(pending, signal) {
   });
 }
 
-function req(path, opts) {
-  if (fastManagementPath(path)) return fastManagement.run(
-    signal => request(path, { ...opts, signal }), opts?.signal,
-    /^\/api\/status\/?(?:\?|$)/.test(path) && /^(GET|HEAD)$/.test(String(opts?.method || 'GET').toUpperCase()));
-  return request(path, opts);
+async function req(path, opts) {
+  for (;;) {
+    try {
+      if (slowManagementPath(path) || lifecyclePath(path)) return await recoveryControls.run(
+        signal => request(path, { ...opts, signal }), opts?.signal, !lifecyclePath(path));
+      if (fastManagementPath(path)) return await fastManagement.run(
+        signal => request(path, { ...opts, signal }), opts?.signal,
+        /^\/api\/status\/?(?:\?|$)/.test(path) && /^(GET|HEAD)$/.test(String(opts?.method || 'GET').toUpperCase()));
+      return await request(path, opts);
+    } catch (error) {
+      if (!(error instanceof ResumeAfterAuth)) throw error;
+      await authRecovery.wait(error.generation, opts?.signal);
+    }
+  }
 }
 
 async function request(path, opts) {
@@ -151,13 +169,10 @@ async function request(path, opts) {
     releaseNetwork?.(); releaseNetwork = null;
   };
   const acquireConnection = async () => {
-    if (fast) return; // The outer PriorityControls lease covers headers and body.
-    if (slow) releaseNetwork = await authNetworkPool.acquire(ctl.signal);
-    else {
-      if (!control && !editRead && !priorityRead)
-        releaseNetwork = await (read ? businessNetworkPool : writeNetworkPool).acquire(ctl.signal);
-      releasePayload = await payloadNetworkPool.acquire(ctl.signal, priorityRead ? -1 : 0);
-    }
+    if (fast || slow) return; // The outer PriorityControls lease covers headers and body.
+    if (!control && !editRead && !priorityRead)
+      releaseNetwork = await (read ? businessNetworkPool : writeNetworkPool).acquire(ctl.signal);
+    releasePayload = await payloadNetworkPool.acquire(ctl.signal, priorityRead ? -1 : 0);
   };
   const waitForRecovery = async fn => {
     clearTimeout(timer); remaining -= Date.now() - armedAt;
@@ -450,6 +465,28 @@ function transitionReq(key, body) {
 // 유휴 시간에 **미리 데워 둔다** — get() 은 memo 라, 이때 받아 두면 나중에 팝업/다이얼로그가
 // 열릴 때 네트워크 없이 즉시 뜬다(실패는 조용히 무시 — 어차피 필요할 때 다시 받는다).
 function idle(fn) { (window.requestIdleCallback || ((f) => setTimeout(f, 250)))(fn); }
+
+async function searchWithAuth(q, scope, only, options) {
+  const path = '/api/search?q=' + encodeURIComponent(q) + '&scope=' + encodeURIComponent(scope || 'scoped');
+  let generation = authRecovery.generation;
+  let result = await req(path + (only ? '&only=' + encodeURIComponent(only) : ''), options);
+  for (let attempt = 0; result?.jira?.needLogin === true; attempt++) {
+    if (attempt) {
+      let timer;
+      try {
+        const delay = new Promise(resolve => { timer = setTimeout(resolve, 1000); });
+        await (options?.signal ? withinRequest(delay, options.signal) : delay);
+      } finally { clearTimeout(timer); }
+    }
+    // Search reports source failures inside HTTP200. Keep healthy sources and join
+    // the ordinary read coordinator instead of leaving the expired Jira result stuck.
+    await authRecovery.wait(generation, options?.signal);
+    generation = authRecovery.generation;
+    const retry = await req(path + '&only=jira', options);
+    result = { ...result, jira: retry.jira };
+  }
+  return result;
+}
 function warmGet(u) { try { get(u).catch(() => {}); } catch (e) { /* noop */ } }
 
 let ticketRevision = null, refreshPending = null;
@@ -597,9 +634,7 @@ export const api = {
     return req("/api/mytasks/epics?keys=" + encodeURIComponent(normalized.join(","))
       + (revalidate ? "&revalidate=1" : ""));
   },
-  search: (q, scope, only) => req("/api/search?q=" + encodeURIComponent(q)
-    + "&scope=" + encodeURIComponent(scope || "scoped")
-    + (only ? "&only=" + encodeURIComponent(only) : "")),               // only=jira|confluence
+  search: searchWithAuth,                                             // only=jira|confluence
   confluenceConfig: () => req("/api/confluence/config"),
   confluenceSource: id => req("/api/confluence/pages/" + encodeURIComponent(id) + "/source"),
   confluenceAttachments: (id,start=0) => req("/api/confluence/pages/" + encodeURIComponent(id) + "/attachments?start=" + start),

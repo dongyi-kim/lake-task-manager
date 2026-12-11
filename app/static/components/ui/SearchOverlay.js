@@ -7,7 +7,7 @@ import { ymdhm } from "../../lib/fmt.js";
 import { forgetRecent, hydrateRecent, recentItems, recordOpen, stripTags } from "../../lib/recent.js";
 import Avatar from "./Avatar.js";
 import RequestNotice from "./RequestNotice.js";
-import { responseFailure } from "../../lib/requestFailure.js";
+import { requestFailure, responseFailure } from "../../lib/requestFailure.js";
 import { createTypeahead } from "../../lib/typeahead.js";
 import { fromBackdrop } from "../../lib/backdrop.js";
 import { categoryColor } from "../../lib/colors.js";
@@ -31,15 +31,30 @@ export default {
   created() {
     // 소스마다 러너를 따로 둔다 — Jira 가 빨리 와도 Confluence 를 안 기다리고 먼저 그린다.
     // 빈/에러 결과는 캐시하지 않는다(순간 실패가 같은 검색어에 굳지 않게).
+    this._searchRequests = {};
     const mk = (only) => createTypeahead(
-      (q) => api.search(q, this.scope, only).then((r) => (r && r[only]) || { items: [] })
+      (q) => {
+        this._searchRequests[only]?.abort();
+        const controller = new AbortController();
+        this._searchRequests[only] = controller;
+        return api.search(q, this.scope, only, {signal:controller.signal}).then((r) => (r && r[only]) || { items: [] })
                 .then(r => r.error ? { ...r, error: typeof r.error === 'object' ? r.error : responseFailure(r, r.status, r.error) } : r)
-                .catch((e) => ({ error: e })),
+                .catch((e) => ({ error: e }))
+                .finally(() => { if (this._searchRequests[only] === controller) delete this._searchRequests[only]; });
+      },
       { minLen: 2, cacheMs: 12000, emptyValue: { items: [] },
         shouldCache: (r) => !!(r && !r.error && ((r.items || []).length > 0)) });
     this._src = { jira: mk("jira"), confluence: mk("confluence"), bitbucket: mk("bitbucket") };
   },
   mounted() {
+    this._onAuthRestored = event => {
+      const service = event.detail?.service || 'jira';
+      if (!this._src[service] || !this.q.trim() || this.loadingSrc[service]) return;
+      const failure = requestFailure(this.res?.[service]?.error, {service});
+      if (!failure || !['auth', 'auth-pending', 'network', 'server', 'timeout'].includes(failure.kind)) return;
+      this._src[service].clear();
+      this.retrySource(service);
+    };
     this._onKey = (e) => {
       if (e.key === "Escape") { this.$emit("close"); return; }
       if (e.key === "ArrowDown") { e.preventDefault(); this.move(1); }
@@ -60,6 +75,8 @@ export default {
   //   ArrowDown/Enter 가 보이지도 않는 목록을 조작하고 티켓을 열어버린다.
   activated() {
     window.addEventListener("keydown", this._onKey);
+    window.addEventListener('auth-ok', this._onAuthRestored);
+    window.addEventListener('service-auth-ok', this._onAuthRestored);
     this.recent = recentItems(RECENT_MAX); // 서버 GET보다 먼저 브라우저가 이미 아는 목록을 표시
     this.loadRecent();                  // 열 때마다 갱신(다른 브라우저에서 연 것도 반영된다)
     // keep-alive 는 검색어를 보존하되 결과까지 영구 보존하면, 티켓 수정 후 같은 검색어로 다시
@@ -70,8 +87,8 @@ export default {
     // 이전 검색어를 선택 상태로 둔다 — 바로 새로 타이핑하면 덮어써지고, 그대로 두면 결과 유지
     this.$nextTick(() => { const el = this.$refs.input; if (el) { el.focus(); el.select(); } });
   },
-  deactivated() { window.removeEventListener("keydown", this._onKey); Object.values(this._src).forEach((t) => t.cancel()); },
-  unmounted() { window.removeEventListener("keydown", this._onKey); Object.values(this._src).forEach((t) => t.cancel()); },
+  deactivated() { this.stopListeners(); },
+  unmounted() { this.stopListeners(); },
   watch: {
     q() { this.schedule(); },
     scope() { if (this.q.trim()) this.run(); },
@@ -103,6 +120,14 @@ export default {
     scopeLabel() { return this.scope === "scoped" ? "소속 프로젝트/스페이스" : "전체"; },
   },
   methods: {
+    cancelRequests() { Object.values(this._searchRequests).forEach(controller => controller.abort()); },
+    stopListeners() {
+      window.removeEventListener('keydown', this._onKey);
+      window.removeEventListener('auth-ok', this._onAuthRestored);
+      window.removeEventListener('service-auth-ok', this._onAuthRestored);
+      this.cancelRequests();
+      Object.values(this._src).forEach(t => t.cancel());
+    },
     retrySource(src) {
       const q = this.q.trim();
       if (!q) return;
@@ -118,6 +143,7 @@ export default {
     fromBackdrop,
     // 디바운스·응답 역전 방어·같은 질의 캐시는 typeahead 가 맡는다(대기 시간은 설정값).
     schedule() {
+      this.cancelRequests();
       const q = this.q.trim();
       if (!q) {
         Object.values(this._src).forEach((t) => t.cancel());

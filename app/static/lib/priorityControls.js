@@ -1,7 +1,7 @@
 import { RequestPool } from './requestPool.js';
 
-// A slow status response must release the reserved management connection for
-// explicit actions. Only this safe read is preempted, then queued again intact.
+// A slow safe status/probe/refresh response releases its reserved connection for
+// explicit actions. Preempted work is queued again intact; mutations are never replayed.
 export class PriorityControls {
   constructor() { this.pool = new RequestPool(1); this.status = null; this.actions = 0; }
 

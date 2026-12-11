@@ -20,7 +20,8 @@ from support.browser import launch_chromium
 from support.paths import STATIC_ROOT
 
 
-def test_refresh_survives_pending_native_renewal_and_queued_reads_twice(tmp_path, monkeypatch):
+@pytest.mark.parametrize('entry', ['refresh', 'idle-return'])
+def test_refresh_survives_pending_native_renewal_and_queued_reads_twice(tmp_path, monkeypatch, entry):
     pw = pytest.importorskip('playwright.sync_api')
     executable = os.environ.get('LTM_BROWSER_EXECUTABLE')
     if executable:
@@ -100,6 +101,10 @@ def test_refresh_survives_pending_native_renewal_and_queued_reads_twice(tmp_path
                         import Refresh from '/components/ui/FloatingRefresh.js';
                         import Login from '/components/ui/LoginOverlay.js';
                         import {api} from '/lib/api.js';window.api=api;window.finished=0;window.refreshed=0;
+                        import {installAuthActivityProbe} from '/lib/authActivity.js';
+                        window.idleClock=0;window.idleChecks=0;
+                        const probe=api.authProbe;api.authProbe=async()=>{try{return await probe();}finally{idleChecks++;}};
+                        window.startIdleObserver=()=>installAuthActivityProbe(api,{now:()=>idleClock});
                         window.addEventListener('data-refresh',e=>e.detail.waitUntil(
                           api.raw('/api/read/refreshed').then(()=>window.refreshed++)));
                         createApp({components:{Refresh,Login},template:`<main><textarea aria-label="draft">keep draft</textarea>
@@ -151,6 +156,9 @@ def test_refresh_survives_pending_native_renewal_and_queued_reads_twice(tmp_path
                 page.goto(f'http://127.0.0.1:{bridge.server_port}/fixture')
                 button = page.get_by_role('button', name='강제 새로고침')
                 pw.expect(button).to_be_visible()
+                if entry == 'idle-return':
+                    page.evaluate('() => {window.stopIdleObserver=startIdleObserver();}')
+                    page.wait_for_function('idleChecks===1')
                 for epoch in (1, 2):
                     release_history.clear(); callback.clear(); renewing.clear(); history_ready.clear(); probe_done.clear(); refreshed.clear()
                     histories = [pool.submit(session.get_json, f'/history/{epoch}/{i}') for i in range(3)]
@@ -159,25 +167,31 @@ def test_refresh_survives_pending_native_renewal_and_queued_reads_twice(tmp_path
                     renewal = pool.submit(client.proactive_auth_probe, force=True, wait=True)
                     assert renewing.wait(5)
                     page.evaluate("epoch => {window.work=Array.from({length:8},(_,i)=>api.raw('/api/read/'+epoch+'-'+i).then(()=>finished++));}", epoch)
-                    with page.expect_response('**/api/auth/probe?recover=1') as response:
-                        button.click()
-                    assert response.value.json()['pending']
+                    if entry == 'refresh':
+                        with page.expect_response('**/api/auth/probe?recover=1') as response:
+                            button.click()
+                        assert response.value.json()['pending']
+                    else:
+                        page.evaluate("idleClock+=3*60*60*1000;window.dispatchEvent(new Event('focus'))")
                     assert probe_done.wait(3)
-                    pw.expect(button).to_have_class('fab-refresh busy auth')
-                    button.click()  # Coalesced while authentication is still pending.
-                    assert state['refreshes'] == epoch - 1 and state['logins'] == 0
+                    if entry == 'refresh':
+                        pw.expect(button).to_have_class('fab-refresh busy auth')
+                        button.click()  # Coalesced while authentication is still pending.
+                    assert state['refreshes'] == (epoch - 1 if entry == 'refresh' else 0) and state['logins'] == 0
                     callback.set()
                     assert renewal.result(timeout=12)['ok']
                     page.clock.fast_forward(5001)
-                    page.wait_for_function("()=>document.querySelector('.fab-refresh').classList.contains('busy') && !document.querySelector('.fab-refresh').classList.contains('auth')")
-                    assert refreshed.wait(2)
-                    assert state['refreshes'] == epoch
+                    if entry == 'refresh':
+                        page.wait_for_function("()=>document.querySelector('.fab-refresh').classList.contains('busy') && !document.querySelector('.fab-refresh').classList.contains('auth')")
+                        assert refreshed.wait(2)
+                        assert state['refreshes'] == epoch
                     assert not any(future.done() for future in histories)
                     page.evaluate("() => {window.editReady=false;window.fresh=api.ticket('DL-1',true).then(()=>window.editReady=true);}")
                     page.wait_for_function('window.editReady')
                     release_history.set()
                     assert all(future.result(timeout=3) == {'history': []} for future in histories)
-                    page.wait_for_function('target=>finished===target*8 && refreshed===target', arg=epoch)
+                    page.wait_for_function('target=>finished===target*8', arg=epoch)
+                    assert page.evaluate('refreshed') == (epoch if entry == 'refresh' else 0)
                     pw.expect(button).not_to_have_class('fab-refresh busy')
                     pw.expect(page.get_by_label('draft')).to_have_value('keep draft')
                     assert page.url.endswith('/fixture') and state['logins'] == 0

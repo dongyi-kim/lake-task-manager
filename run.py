@@ -1521,6 +1521,8 @@ def _run_tray(s):
             return pystray.MenuItem(label, on_click, checked=checked, radio=True)
         return [item_for(l, sp) for l, sp in HK_OPTS]
 
+    restart_item = pystray.MenuItem("업데이트 후 재시작", on_restart)
+    quit_item = pystray.MenuItem("종료", on_quit)
     menu = pystray.Menu(
         pystray.MenuItem("앱 열기", on_open, default=True),
         pystray.MenuItem("상태 확인", on_health),
@@ -1529,14 +1531,15 @@ def _run_tray(s):
         pystray.MenuItem("SSO 상태 새로고침", lambda icon, item: probe_sso_async(icon)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("빠른 열기 단축키", pystray.Menu(lambda: hotkey_items())),
-        pystray.MenuItem("업데이트 후 재시작", on_restart),
+        restart_item,
         pystray.MenuItem("컴퓨터 시작 시 자동 실행", on_autostart,
                          checked=lambda item: autostart_state["enabled"]),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("종료", on_quit),
+        quit_item,
     )
     from app.launcher.tray_process import ProcessTrayIcon
-    icon = ProcessTrayIcon("lake-task-manager", img, "Lake Task Manager", menu)
+    icon = ProcessTrayIcon("lake-task-manager", img, "Lake Task Manager", menu,
+                          urgent_items=(restart_item, quit_item))
     def refresh_autostart():
         autostart_state["enabled"] = _autostart_enabled()
         icon.update_menu()

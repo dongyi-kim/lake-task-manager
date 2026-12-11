@@ -46,7 +46,7 @@ class ProcessTrayIcon:
     callbacks run on independent backend workers; either may wait without stopping
     the native message loop. Only a child that actually exits is recreated.
     """
-    def __init__(self, name, image, title, menu, *, process_factory=subprocess.Popen, record=None):
+    def __init__(self, name, image, title, menu, *, process_factory=subprocess.Popen, record=None, urgent_items=()):
         self.name, self.title, self.menu = name, title, menu
         self._image = None
         if image is not None:
@@ -58,6 +58,8 @@ class ProcessTrayIcon:
         self._refresh = threading.Event()
         self._refresh.set()
         self._clicks = queue.SimpleQueue()
+        self._urgent_clicks = queue.SimpleQueue()
+        self._urgent_items = tuple(urgent_items)
         self._snapshot, self._actions = [], {}
         self._version, self._visible = 0, False
         self._probe = (None, 0.)
@@ -87,6 +89,7 @@ class ProcessTrayIcon:
         self._stop.set()
         self._refresh.set()
         self._clicks.put(None)
+        self._urgent_clicks.put(None)
 
     def _note(self, event, **fields):
         if self._record:
@@ -120,9 +123,15 @@ class ProcessTrayIcon:
             except Exception as error:
                 self._note("tray_menu_failed", error=str(error)[:200])
 
-    def _dispatch(self):
+    def _queue_action(self, action):
+        callback = self._actions.get(action)
+        target = self._urgent_clicks if any(callback is item for item in self._urgent_items) else self._clicks
+        target.put(action)
+
+    def _dispatch(self, source=None):
+        source = self._clicks if source is None else source
         while not self._stop.is_set():
-            action = self._clicks.get()
+            action = source.get()
             if action is None:
                 return
             callback = self._actions.get(action)
@@ -135,6 +144,7 @@ class ProcessTrayIcon:
     def run(self, setup=None):
         threading.Thread(target=self._menus, name="tray-menu-snapshots", daemon=True).start()
         threading.Thread(target=self._dispatch, name="tray-actions", daemon=True).start()
+        threading.Thread(target=self._dispatch, args=(self._urgent_clicks,), name="tray-lifecycle", daemon=True).start()
         if setup:
             threading.Thread(target=setup, args=(self,), name="tray-setup", daemon=True).start()
         while not self._stop.is_set():
@@ -202,7 +212,7 @@ class ProcessTrayIcon:
                 if message.get("event") == "pump":
                     self._probe = (message.get("ok"), message.get("at", time.monotonic()))
                 elif message.get("event") == "click":
-                    self._clicks.put(message.get("action"))
+                    self._queue_action(message.get("action"))
             if not self._stop.is_set():
                 self._note("tray_owner_exited", returncode=child.poll())
         finally:

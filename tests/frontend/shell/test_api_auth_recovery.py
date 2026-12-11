@@ -9,6 +9,106 @@ from support.paths import STATIC_ROOT, REPO_ROOT
 
 
 SCENARIOS = {
+    "refresh_auth_rejection_does_not_pin_the_recovery_connection": r"""
+      const ctl=new AbortController();let probes=0,refreshes=0;
+      globalThis.fetch=async path=>{
+        if(path.includes('/auth/probe')){probes++;return json({ok:true});}
+        refreshes++;return refreshes===1?rejected():json({ok:true});
+      };
+      const result=api.raw('/api/refresh',{method:'POST',signal:ctl.signal}).catch(e=>e);
+      try{
+        await until(()=>probes===1);assert.deepEqual(await result,{ok:true});
+        assert.equal(probes,1);assert.equal(refreshes,2);
+      }finally{ctl.abort();}
+    """,
+    "quit_and_restart_bypass_stuck_login_and_resume_preempted_auth": r"""
+      const login=deferred(),probe=deferred();const calls=[];let probes=0;
+      globalThis.fetch=(path,options)=>{
+        calls.push(path);
+        if(path==='/api/login')return login.promise;
+        if(path.includes('/auth/probe')){
+          probes++;
+          return new Promise((resolve,reject)=>{
+            options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+            probe.promise.then(resolve,reject);
+          });
+        }
+        return Promise.resolve(json({ok:true,action:path.includes('quit')?'quit':'restart'}));
+      };
+      const signingIn=api.login(),renewing=api.recoverAuth();
+      try{
+        await until(()=>calls.includes('/api/login')&&probes===1);
+        const restart=api.updateRestart(),quit=api.raw('/api/app/quit',{method:'POST'});
+        await until(()=>calls.includes('/api/app/quit')&&calls.includes('/api/app/update-restart'));
+        assert.equal((await restart).action,'restart');assert.equal((await quit).action,'quit');
+        assert.equal(calls.filter(path=>path==='/api/login').length,1);
+        probe.resolve(json({ok:true}));assert.equal((await renewing).ok,true);
+      }finally{login.resolve(json({ok:true,pending:true}));probe.resolve(json({ok:true}));await signingIn;}
+    """,
+    "idle_pending_probe_joins_recovery_without_another_activity": r"""
+      const {installAuthActivityProbe}=await import(ACTIVITY);
+      globalThis.document=new EventTarget(); document.visibilityState='visible';
+      let clock=0,activityProbes=0,forcedProbes=0;
+      const renewal=deferred();
+      globalThis.fetch=async path=>{
+        if(path==='/api/auth/probe') return json(++activityProbes===1?{ok:true}:{ok:false,pending:true});
+        if(path.includes('/api/auth/probe?recover=1')){forcedProbes++;return renewal.promise;}
+        return json({ok:true});
+      };
+      const stop=installAuthActivityProbe(api,{now:()=>clock});
+      try{
+        await until(()=>activityProbes===1);await new Promise(r=>setImmediate(r));
+        clock=3*60*60*1000;window.dispatchEvent(new Event('focus'));
+        await until(()=>forcedProbes===1);
+        renewal.resolve(json({ok:true,recovered:true}));
+        await until(()=>events.includes('auth-ok'));
+        assert.equal(activityProbes,2);assert.equal(forcedProbes,1);assert.equal(logins(),0);
+      }finally{stop();renewal.resolve(json({ok:true}));}
+    """,
+    "idle_degraded_probe_keeps_recovering_without_refresh": r"""
+      const {installAuthActivityProbe}=await import(ACTIVITY);
+      globalThis.document=new EventTarget(); document.visibilityState='visible';
+      let clock=0,activityProbes=0,forcedProbes=0;
+      const renewal=deferred();
+      globalThis.fetch=async path=>{
+        if(path==='/api/auth/probe') return json(++activityProbes===1?{ok:true}:{ok:false,mode:'degraded'});
+        if(path.includes('/api/auth/probe?recover=1')){forcedProbes++;return renewal.promise;}
+        return json({ok:true});
+      };
+      const stop=installAuthActivityProbe(api,{now:()=>clock});
+      try{
+        await until(()=>activityProbes===1);await new Promise(r=>setImmediate(r));
+        clock=3*60*60*1000;document.dispatchEvent(new Event('pointerdown'));
+        await until(()=>forcedProbes===1);
+        renewal.resolve(json({ok:true}));await until(()=>events.includes('auth-ok'));
+        assert.equal(activityProbes,2);assert.equal(forcedProbes,1);assert.equal(logins(),0);
+      }finally{stop();renewal.resolve(json({ok:true}));}
+    """,
+    "idle_search_partial_failure_and_page_reads_share_recovery": r"""
+      const renewal=deferred(),searches=[],reads=new Map();let ready=false,probes=0,refreshes=0;
+      globalThis.fetch=async path=>{
+        if(path.includes('/auth/probe')){probes++;return renewal.promise;}
+        if(path==='/api/refresh'){refreshes++;return json({ok:true});}
+        if(path.startsWith('/api/search?')){
+          searches.push(path);
+          return json({jira:ready?{items:[{key:'DL-1',title:'recovered ticket'}]}:
+            {items:[],error:'session expired',needLogin:true},
+            confluence:{items:[{title:'retained document'}]},bitbucket:{items:[]}});
+        }
+        reads.set(path,(reads.get(path)||0)+1);
+        return ready?json({key:path}):rejected();
+      };
+      const search=api.search('DL-1','scoped');
+      const pages=Promise.all(['/api/wbs','/api/vit','/api/ticket/DL-1'].map(path=>api.raw(path)));
+      await until(()=>probes===1);ready=true;renewal.resolve(json({ok:true,recovered:true}));
+      const result=await search;await pages;
+      assert.deepEqual(result.jira.items,[{key:'DL-1',title:'recovered ticket'}]);
+      assert.deepEqual(result.confluence.items,[{title:'retained document'}]);
+      assert.equal(searches.length,2);
+      assert.equal(new URL('http://local'+searches[1]).searchParams.get('only'),'jira');
+      assert.equal(probes,1);assert.equal(refreshes,0);assert.equal(logins(),0);
+      assert.ok([...reads.values()].every(n=>n===2));
+    """,
     "verified_login_supersedes_a_stuck_silent_probe_and_unblocks_refresh": r"""
       let ready=false,probes=0;
       globalThis.fetch=(path,options)=>{
@@ -86,7 +186,11 @@ SCENARIOS = {
         const management=Promise.all([api.login(),api.updateRestart(),api.raw('/api/app/quit',{method:'POST'})]);
         await until(()=>calls.includes('/api/login')&&calls.includes('/api/app/update-restart')&&calls.includes('/api/app/quit'));
         await management;
-        assert.equal(calls.filter(p=>p.startsWith('/api/auth/probe')).length,1);
+        // A safe probe may be preempted and resumed so explicit lifecycle actions
+        // never wait behind login/auth. The actions themselves are never replayed.
+        assert.ok(calls.filter(p=>p.startsWith('/api/auth/probe')).length<=2);
+        for(const path of ['/api/login','/api/app/update-restart','/api/app/quit'])
+          assert.equal(calls.filter(p=>p===path).length,1);
       }finally{data.resolve();probe.resolve(json({ok:true}));await Promise.allSettled(work);}
     """,
     "tracking_status_and_history_recover_with_both_control_permits_held": r"""
@@ -319,7 +423,8 @@ def test_api_silent_auth_recovery(scenario):
     script += SCENARIOS[scenario]
     for token, relative in [("API", "lib/api.js"), ("TASK_MODEL", "components/mytasks/taskModel.js"),
                             ("WORKLOAD", "components/workload/recovery.js"),
-                            ("REFRESH", "components/ui/FloatingRefresh.js")]:
+                            ("REFRESH", "components/ui/FloatingRefresh.js"),
+                            ("ACTIVITY", "lib/authActivity.js")]:
         script = script.replace(token, json.dumps((STATIC_ROOT / relative).as_uri()))
     result = subprocess.run([node, "--input-type=module"], input=script,
                             capture_output=True, text=True, encoding="utf-8", timeout=12)
