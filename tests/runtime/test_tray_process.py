@@ -37,6 +37,30 @@ class Menu:
         return iter(self.items)
 
 
+def test_quit_and_restart_do_not_wait_for_a_stuck_regular_callback():
+    from app.launcher.tray_process import ProcessTrayIcon, menu_snapshot
+    held, release, quit_seen, restart_seen = (threading.Event() for _ in range(4))
+    def slow(_icon, _item):
+        held.set()
+        release.wait(3)
+    quit_item = Item('Quit', lambda *_: quit_seen.set())
+    restart_item = Item('Restart', lambda *_: restart_seen.set())
+    menu = Menu(Item('Open', slow), quit_item, restart_item)
+    icon = ProcessTrayIcon('fixture', None, 'fixture', menu, urgent_items=(quit_item, restart_item))
+    rows, icon._actions = menu_snapshot(menu)
+    normal = threading.Thread(target=icon._dispatch, daemon=True)
+    urgent = threading.Thread(target=icon._dispatch, args=(icon._urgent_clicks,), daemon=True)
+    normal.start(); urgent.start()
+    try:
+        icon._queue_action(rows[0]['action'])
+        assert held.wait(1)
+        icon._queue_action(rows[1]['action']); icon._queue_action(rows[2]['action'])
+        assert quit_seen.wait(1) and restart_seen.wait(1)
+        assert not release.is_set()
+    finally:
+        release.set(); icon.stop(); normal.join(2); urgent.join(2)
+
+
 def test_native_menu_contains_only_cached_values_and_enqueues_click_without_backend_call():
     from app.launcher.tray_process import menu_snapshot
     from app.launcher.tray_host import build_menu

@@ -12,6 +12,13 @@ export function installAuthActivityProbe(api, options) {
   const intervalMs = Number(opt.intervalMs) || AUTH_INTERVAL_MS;
   const cooldownMs = Number(opt.cooldownMs) || AUTH_COOLDOWN_MS;
   let lastProbeAt = -Infinity, inFlight = null, disposed = false;
+  const recoveryController = new AbortController();
+  const recover = () => {
+    if (disposed || doc.visibilityState === 'hidden' || win.navigator?.onLine === false) return;
+    // Join the same coordinator as page/ticket reads. Pending or transient failures must
+    // keep progressing without another click; disposing this observer cancels only its wait.
+    return api.waitForAuth(recoveryController.signal);
+  };
 
   const probe = () => {
     const at = now();
@@ -20,10 +27,13 @@ export function installAuthActivityProbe(api, options) {
     lastProbeAt = at;
     inFlight = Promise.resolve().then(() => api.authProbe()).then((result) => {
       if (disposed || !result) return;
+      if (result.ok === false) return recover();
       if (result.recovered) win.dispatchEvent(new CustomEvent("auth-ok"));
       else if (result.needLogin) win.dispatchEvent(new CustomEvent("need-login"));
     }).catch(() => {
-      // 오프라인/서버 일시 정지는 인증 만료가 아니다. 실제 API 요청과 다음 활동이 재시도한다.
+      // A temporary local/SSO outage on wake must not suppress recovery for four minutes.
+      // The coordinator distinguishes transport trouble from confirmed login requirements.
+      return recover()?.catch(() => {});
     }).finally(() => { inFlight = null; });
     return inFlight;
   };
@@ -43,6 +53,7 @@ export function installAuthActivityProbe(api, options) {
   return () => {
     if (disposed) return;
     disposed = true;
+    recoveryController.abort();
     win.removeEventListener("focus", visible);
     win.removeEventListener("online", visible);
     doc.removeEventListener("visibilitychange", visible);
