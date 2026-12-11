@@ -1,5 +1,7 @@
 # app/launcher
 
+- `instance_process.py`: 명시적 재실행·업데이트에서 포트 소유 PID, 설치별 named 실행 파일 경로, 생성 시각과 열린 프로세스 핸들을 검증한 뒤 이전 supervisor부터 회수한다. 자동 worker 복구에서는 강제 종료하지 않는다.
+
 - `tray_process.py`: 서버 프로세스의 메뉴 상태를 스냅샷으로 만들고 별도 트레이 프로세스를 소유한다. 메뉴 갱신과 클릭 처리는 각각 비동기로 진행한다.
 - `tray_host.py`: Windows 메시지 루프와 캐시된 메뉴만 실행한다. 네트워크·Jira·앱 콜백을 불러오지 않는다. 클릭은 메모리 대기열에 넣은 뒤 해당 자식만 상속한 전용 stdin/stdout pipe로 전달한다.
 - `tray_protocol.py`: 전용 pipe의 메시지 크기와 프레임을 검증한다. 전송은 native 콜백과 별도 스레드에서 수행하고, 상태 갱신은 최신 값으로 합친다.

@@ -195,12 +195,14 @@ def test_restart_never_starts_a_server_while_the_old_port_is_occupied(monkeypatc
     import run as launcher
     from app.infra import runtime_diagnostics
     from app.launcher.instance import wait_port_free
+    from app.launcher import instance
 
     monkeypatch.setenv("LAKE_RESTART", "1")
     monkeypatch.setattr(sys, "argv", ["run.py"])
     monkeypatch.setattr(launcher, "_ensure_deps", lambda: None)
     monkeypatch.setattr(runtime_diagnostics, "install_exception_hooks", lambda *args, **kwargs: None)
-    monkeypatch.setattr(launcher, "_wait_port_free", lambda port: wait_port_free(port, timeout=.01))
+    monkeypatch.setattr(instance, "wait_port_free", lambda port: wait_port_free(port, timeout=.01))
+    monkeypatch.setattr(instance, "force_stop_existing", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(launcher, "_supervise_runtime", lambda *args, **kwargs: pytest.fail("occupied port spawned server"))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
