@@ -109,11 +109,11 @@ def test_hidden_tray_window_is_reopened_and_service_is_not_replaced_by_jira(brid
             timers.append(self)
     monkeypatch.setattr(bridge.main.threading, "Timer", Timer)
     monkeypatch.setattr(launcher, "_do_login_in_window",
-                        lambda *_args, **kwargs: calls.append(kwargs["service"]) or True)
+                        lambda *_args, **kwargs: calls.append((kwargs["service"], kwargs["interactive"])) or True)
     first = bridge.main.request_service_login("confluence")
     assert first["pending"] and opened == [True] and len(timers) == 1
     launcher._run_pending_login(None, None, None, bridge.main)
-    assert calls == ["confluence"]
+    assert calls == [("confluence", True)]
     assert bridge.requests.status("confluence")["succeeded"]
     # Late fallback cannot repeat an attempt already consumed by the managed window.
     timers[0].target(*timers[0].args)
@@ -137,7 +137,7 @@ def test_browser_only_server_returns_before_login_and_coalesces_until_completion
     assert len(workers) == 1
     workers[0].target(*workers[0].args)
     assert calls == [("https://confluence.example", "fixture-store", {
-        "service": "confluence", "timeout": 300, "paths": ["/rest/api/user/current"]})]
+        "service": "confluence", "timeout": 300, "paths": ["/rest/api/user/current"], "interactive": True})]
     assert bridge.reset == [True]
     assert not bridge.requests.status("confluence")["pending"]
 
@@ -174,10 +174,12 @@ def test_window_login_failure_always_releases_the_request(bridge, monkeypatch):
 
 
 @pytest.mark.parametrize("save_fails", [False, True])
-def test_managed_login_selects_confluence_and_keeps_the_app_page(monkeypatch, save_fails):
+def test_managed_login_selects_confluence_and_keeps_the_app_page(monkeypatch, save_fails, tmp_path):
     import run as launcher
     import app.auth.sso_session as sso
     import app.auth.sso_navigation as navigation
+    import app.infra.settings as settings_module
+    monkeypatch.setattr(settings_module, 'CACHE_DIR', tmp_path)
     probes, saves, resets = [], [], []
     page = SimpleNamespace()
     context = SimpleNamespace(pages=[page])
@@ -198,6 +200,65 @@ def test_managed_login_selects_confluence_and_keeps_the_app_page(monkeypatch, sa
                                        service="confluence") is not save_fails
     assert probes == [("https://confluence.example", ["/current"])]
     assert saves[0][0] == "confluence" and resets == ([] if save_fails else [True])
+
+
+def test_explicit_managed_login_opens_window_before_silent_or_identity_work(monkeypatch):
+    import run as launcher
+    import app.auth.sso_session as sso
+    import app.auth.sso_navigation as navigation
+    events = []
+    page = SimpleNamespace()
+    login = SimpleNamespace(is_closed=lambda: False, close=lambda: events.append('closed'),
+                            bring_to_front=lambda: events.append('foreground'))
+    def new_page():
+        events.append('opened')
+        return login
+    context = SimpleNamespace(pages=[page, login], new_page=new_page)
+    settings = SimpleNamespace(jira_base='https://jira.example',
+        auth_targets=[('Jira', 'https://jira.example', ['/myself'])])
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError('explicit login waited for hidden work before opening its window')
+    monkeypatch.setattr(sso, 'service_probe', forbidden)
+    monkeypatch.setattr(launcher, '_silent_renew_via_provider', forbidden)
+    monkeypatch.setattr(launcher, '_headless_cert_login', forbidden)
+    monkeypatch.setattr(launcher, '_login_one_service', lambda *_args: (events.append('login') or True, 'ready'))
+    monkeypatch.setattr(launcher, '_poke_auth_changed', lambda *_: events.append('notified'))
+    monkeypatch.setattr(navigation, 'login_state', lambda _: {'cookies': [], 'origins': []})
+    client = SimpleNamespace(sso_store=lambda: SimpleNamespace(save=lambda *_: events.append('saved')),
+                             reset_provider=lambda: events.append('reset'))
+    assert launcher._do_login_in_window(settings, page, context, SimpleNamespace(_client=client),
+                                       service='jira', p=object(), interactive=True)
+    assert events[:3] == ['opened', 'foreground', 'login']
+    assert events.count('saved') == events.count('reset') == 1
+
+
+def test_explicit_fallback_opens_headed_browser_first(monkeypatch):
+    import app.auth.sso_session as sso
+    sync_api = ModuleType('playwright.sync_api')
+    sync_api.sync_playwright = lambda: nullcontext(object())
+    monkeypatch.setitem(sys.modules, 'playwright.sync_api', sync_api)
+    calls = []
+    monkeypatch.setattr(sso, '_login_attempt', lambda *_args, **kwargs: calls.append(kwargs) or True)
+    assert sso.login_wait('https://jira.example', object(), interactive=True)
+    assert len(calls) == 1 and calls[0]['headless'] is False
+
+
+def test_failed_explicit_browser_start_is_recorded_and_can_retry(bridge, monkeypatch, tmp_path):
+    import app.auth.sso_session as sso
+    import app.infra.settings as settings
+    monkeypatch.setattr(settings, 'CACHE_DIR', tmp_path)
+    monkeypatch.setattr(bridge.main, '_dispatch_login', lambda _: None)
+    bridge.main.request_service_login('jira')
+    def failed(*_args, **_kwargs):
+        raise MemoryError('SECRET_BROWSER_DETAILS')
+    monkeypatch.setattr(sso, 'login_wait', failed)
+    bridge.main._login_in_background('jira')
+    raw = (tmp_path / 'logs/runtime/failures.jsonl').read_text(encoding='utf-8')
+    record = json.loads(raw)
+    assert record['component'] == 'sso-login' and record['errorType'] == 'MemoryError'
+    assert 'SECRET_BROWSER_DETAILS' not in raw
+    assert not bridge.main.login_request_status('jira')['pending']
+    assert bridge.main.request_service_login('jira')['started']
 
 
 def test_status_exposes_only_latest_jira_login_attempt(bridge, monkeypatch):

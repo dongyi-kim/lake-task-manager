@@ -247,6 +247,7 @@ def _login_one_service(page, context, name, base, paths, per_timeout, appmain):
         except Exception:
             pass                                          # 아이들 안 돼도 아래 재시도 루프가 커버
     except Exception as e:
+        _record_runtime_failure("sso-login-navigation", e)
         return False, f"페이지 열기 실패({e})"
     landed = ""
     try:
@@ -268,7 +269,7 @@ def _login_one_service(page, context, name, base, paths, per_timeout, appmain):
 
 
 def _do_login_in_window(s, page, context, appmain, per_timeout=300, only_primary=False, p=None,
-                        service=None):
+                        service=None, interactive=False):
     """[prod] **별도 임시 창**을 열어 Jira → Confluence → Bitbucket(설정된 것만) SSO 로그인.
 
     앱 창(page)은 건드리지 않는다 — 로그인 전용 페이지(창)를 새로 열어 거기서 IdP 로그인하고,
@@ -278,7 +279,8 @@ def _do_login_in_window(s, page, context, appmain, per_timeout=300, only_primary
     각 서비스는 도메인이 달라 SSO 쿠키가 따로 필요하다(하나만 로그인하면 나머지는 401).
     셋 중 하나라도 인증이 안 되면 세션은 저장하되 로그인 미완료로 남긴다
     (앱은 '로그인 필요' 를 다시 띄운다 — 부분 인증이라도 되는 기능은 동작).
-    이미 인증된 서비스는 창을 열지 않고 통과 → 자동 취득 시 불필요한 창이 안 뜬다.
+    interactive=True는 사용자가 누른 재인증이다. 이때는 긴 무음 확인보다 창을 먼저 연다.
+    그 외 호출은 이미 인증된 서비스를 창 없이 통과시킨다.
     """
     from app.auth.sso_session import service_probe
     from app.auth.sso_navigation import login_state
@@ -298,9 +300,9 @@ def _do_login_in_window(s, page, context, appmain, per_timeout=300, only_primary
         for name, base, paths in targets:
             _window_phase("login-probe", max(30, 10 * len(paths)))
             # 이미 세션이 살아 있으면(직전 로그인·리다이렉트) 창을 열지 않고 통과
-            ok, why = service_probe(context, base, paths)
+            ok, why = (False, "사용자가 재인증을 요청했습니다") if interactive else service_probe(context, base, paths)
             silent_ok = False
-            if not ok:
+            if not ok and not interactive:
                 # ① 먼저 **창 없이** — headless provider 로 리다이렉트 체인을 완주시킨다.
                 #    IdP 세션이 살아 있으면 사용자는 창을 아예 못 본다(대부분의 '계속 뜨는' 창이 이 경우).
                 _window_phase("login-renewal", 120)
@@ -308,7 +310,7 @@ def _do_login_in_window(s, page, context, appmain, per_timeout=300, only_primary
                     ok = True
                     silent_ok = True                      # provider 가 이미 저장·보유 → 아래서 또 저장 안 함
                     print(f"[login]   {name} 창 없이 인증됨(리다이렉트)")
-            if not ok and p is not None:
+            if not ok and not interactive and p is not None:
                 _window_phase("login-headless", 120)
                 # ② 그래도 안 되면(첫 로그인 등) **창 없이 cert 자동 인증**을 시도한다.
                 #    사내 인증이 로컬 인증서로 자동 처리되면 여기서 끝 — id/pw 창이 안 뜬다.
@@ -320,6 +322,10 @@ def _do_login_in_window(s, page, context, appmain, per_timeout=300, only_primary
                 _window_phase("login-page", 45)
                 if login_page is None or login_page.is_closed():
                     login_page = context.new_page()      # 로그인 전용 임시 창 (앱 창과 별개)
+                try:
+                    login_page.bring_to_front()
+                except Exception:
+                    pass
                 ok, why = _login_one_service(login_page, context, name, base, paths, per_timeout, appmain)
             results.append((name, ok))
             print(f"[login] {name}: {'OK' if ok else '실패'} — {why}")
@@ -334,6 +340,7 @@ def _do_login_in_window(s, page, context, appmain, per_timeout=300, only_primary
                         appmain._client.sso_store().save(name.lower(), login_state(context))
                         appmain._client.reset_provider()
                     except Exception as e:
+                        _record_runtime_failure("sso-session-save", e)
                         print(f"[login]   세션 저장 실패: {e}")
                         results[-1] = (name, False)
                 # 인증이 방금 섰다 → 설정창·상단 알림이 **바로** 다시 확인하게 앱 페이지를 깨운다.
@@ -354,6 +361,7 @@ def _do_login_in_window(s, page, context, appmain, per_timeout=300, only_primary
         print("[login] " + ("전체 완료 — " if all_ok else "일부 미완료 — ")
               + ", ".join(f"{n}={'O' if ok else 'X'}" for n, ok in results))
     except Exception as e:
+        _record_runtime_failure("sso-login-window", e)
         print(f"[login] 오류: {e}")
     finally:
         # 임시 로그인 창 + SSO 과정에서 뜬 팝업까지 전부 닫는다(앱 창 page 만 남긴다).
@@ -376,7 +384,7 @@ def _run_pending_login(s, page, context, appmain, p=None):
     attempt_id = appmain.login_request_status(service)["attemptId"]
     succeeded = False
     try:
-        succeeded = _do_login_in_window(s, page, context, appmain, p=p, service=service)
+        succeeded = _do_login_in_window(s, page, context, appmain, p=p, service=service, interactive=True)
     finally:
         appmain.complete_login_request(service, succeeded, attempt_id)
 
@@ -1119,8 +1127,8 @@ def _window_session(s, auto_login=False, headless=False, on_ready=None, server=N
                 on_ready()
             except Exception:
                 pass
-        if auto_login and s.jira_env == "prod":
-            appmain.request_service_login("jira")
+        # App-root's activity probe and backend keepalive own quiet startup recovery.
+        # Do not occupy this window owner with an interactive attempt before a user asks.
         i = 0
         while not page.is_closed():
             if crashed:

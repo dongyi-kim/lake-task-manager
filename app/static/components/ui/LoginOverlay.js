@@ -174,9 +174,7 @@ export default {
         <span v-if="pendingServices.length" class="connection-copy">다른 서비스 로그인 {{ pendingServices.length }}건 대기 중</span>
         <template v-if="busy">
           <div class="login-prog" :class="{ manual: phase === 'manual' }"><i :style="{ width: prog + '%' }"></i></div>
-          <div class="login-sub">{{ phase === 'manual'
-              ? '자동 로그인이 되지 않아 수동 로그인 창을 띄웁니다 — 사내 로그인을 끝까지 완료해 주세요.'
-              : '자동 로그인을 시도하는 중입니다… 실패하면 수동 로그인 창이 뜹니다.' }}</div>
+          <div class="login-sub">로그인 창에서 인증을 완료하면 대기 중인 조회를 이어갑니다.</div>
         </template>
         <div class="connection-actions">
           <button class="toast-act" type="button" :disabled="busy" @click="doLogin">{{ busy ? '로그인 진행 중…' : '다시 시도' }}</button>
