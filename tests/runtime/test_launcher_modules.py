@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import io
 
 import run as launcher
 from app.launcher import hotkey, instance, shortcuts
@@ -24,7 +25,9 @@ def test_hotkey_parser_contract():
 
 def test_single_instance_returns_immediately_when_port_is_not_ltm(monkeypatch):
     monkeypatch.setattr(instance, "ltm_health", lambda base: None)
-    assert instance.signal_existing_instance(SimpleNamespace(app_port=4457)) is False
+    monkeypatch.setattr(instance, "port_is_listening", lambda port: True)
+    monkeypatch.setattr(instance, 'force_stop_existing', lambda *_args, **_kwargs:False, raising=False)
+    assert instance.signal_existing_instance(SimpleNamespace(app_port=4457,jira_env='mock')) is False
 
 
 def test_stale_single_instance_is_replaced_before_focus(monkeypatch):
@@ -36,14 +39,10 @@ def test_stale_single_instance_is_replaced_before_focus(monkeypatch):
 
 
 def test_current_single_instance_receives_open_request(monkeypatch, capsys):
-    class Response:
-        def read(self):
-            return b'{"action":"focus"}'
-
     monkeypatch.setattr(instance, "ltm_health", lambda base: {"status": "ok"})
     monkeypatch.setattr(instance, "disk_rev", lambda: "same")
     monkeypatch.setattr(instance, "running_rev", lambda base: "same")
-    monkeypatch.setattr(instance.urllib.request, "urlopen", lambda request, timeout: Response())
+    monkeypatch.setattr(instance, "open_local", lambda request, timeout: io.BytesIO(b'{"action":"focus"}'))
     assert instance.signal_existing_instance(SimpleNamespace(app_port=4457)) is True
     assert "기존 창을 앞으로" in capsys.readouterr().out
 

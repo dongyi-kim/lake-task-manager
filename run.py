@@ -39,6 +39,7 @@ from app.launcher.instance import (
     port_is_listening as _port_is_listening,
     signal_existing_instance as _signal_existing_instance,
     wait_port_free as _wait_port_free,
+    prepare_restart as _prepare_restart,
 )
 from app.launcher.shortcuts import (
     autostart_enabled as _autostart_enabled,
@@ -1767,7 +1768,7 @@ def main():
 
     if os.getenv("LAKE_RESTART"):
         # 업데이트 후 재기동: 직전 인스턴스가 포트를 놓을 때까지 기다린 뒤 같은 설정 포트로 기동.
-        if not _wait_port_free(s.app_port):
+        if not _prepare_restart(s):
             raise SystemExit(f"[runtime] 고정 포트 {s.app_port}의 기존 인스턴스가 종료되지 않았습니다.")
     elif _signal_existing_instance(s):
         # 단일 인스턴스: 이미 떠 있으면 그 인스턴스에 창을 띄우/포커스 시키고 끝낸다(새 백엔드 안 띄움).

@@ -34,7 +34,7 @@ def test_existing_instance_is_focused_when_business_health_and_revision_are_over
         if url.endswith("/api/app/open"):
             return response({"action": "focus"})
         raise AssertionError("overload must never cause quit: " + url)
-    monkeypatch.setattr(instance.urllib.request, "urlopen", open_url)
+    monkeypatch.setattr(instance, "open_local", open_url)
     monkeypatch.setattr(instance, "disk_rev", lambda: "new")
     assert instance.signal_existing_instance(SimpleNamespace(app_port=4457)) is True
     assert calls == ["http://127.0.0.1:4457/api/health/live",
@@ -48,7 +48,7 @@ def test_older_instance_without_live_contract_retains_legacy_health_detection(mo
         if url.endswith("/live"):
             raise HTTPError(url, 404, "Not found", {}, response({"detail": "Not Found"}))
         return response(LEGACY)
-    monkeypatch.setattr(instance.urllib.request, "urlopen", open_url)
+    monkeypatch.setattr(instance, "open_local", open_url)
     assert instance.ltm_health("http://127.0.0.1:4457") == LEGACY
     assert calls == ["http://127.0.0.1:4457/api/health/live", "http://127.0.0.1:4457/api/health"]
 
@@ -61,11 +61,11 @@ def test_older_instance_without_live_contract_retains_legacy_health_detection(mo
 def test_unrelated_or_malformed_live_contract_never_claims_an_ltm_instance(monkeypatch, payload):
     def open_url(url, timeout):
         return response(payload if url.endswith("/live") else {"status": "ok"})
-    monkeypatch.setattr(instance.urllib.request, "urlopen", open_url)
+    monkeypatch.setattr(instance, "open_local", open_url)
     assert instance.ltm_health("http://127.0.0.1:4457") is None
 
 
 def test_malformed_legacy_environment_is_rejected_without_crashing_launcher(monkeypatch):
-    monkeypatch.setattr(instance.urllib.request, "urlopen",
+    monkeypatch.setattr(instance, "open_local",
                         lambda url, timeout: response({**LEGACY, "env": []}))
     assert instance.ltm_health("http://127.0.0.1:4457") is None
