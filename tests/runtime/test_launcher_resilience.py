@@ -290,7 +290,9 @@ def test_window_lifecycle_releases_live_count_and_cleans_up_on_owner(monkeypatch
             ns["_window_session"](SimpleNamespace(app_port=port, jira_env="mock"))
     else:
         assert ns["_window_session"](SimpleNamespace(app_port=port, jira_env="prod"), auto_login=True)
-        assert ("login", "jira") in events
+        # Automatic recovery is already owned by the app's quiet coordinator; a
+        # startup interactive request must not occupy the window owner before a click.
+        assert ("login", "jira") not in events
     assert [name for name, _ in events].count("opened") == 1
     assert [name for name, _ in events].count("closed") == 1
     assert all(thread_id == owner for name, thread_id in events if name != "login")

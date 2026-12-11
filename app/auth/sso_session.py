@@ -1221,18 +1221,19 @@ def _login_attempt(p, base, store, service, headless, timeout, poll, paths=None)
 HEADLESS_LOGIN_SECS = 35
 
 
-def login_wait(base, store, service="jira", timeout=300, poll=2.0, paths=None):
+def login_wait(base, store, service="jira", timeout=300, poll=2.0, paths=None, *, interactive=False):
     """[웹/자동] SSO 로그인 완료를 폴링으로 감지해 세션 저장.
 
     ★ **먼저 창 없이(headless)** 시도한다 — 사내 SSO 가 로컬 인증서로 자동 인증되면 창이
     아예 안 뜬다. 그 안에 안 끝나면(=사람이 직접 입력해야 하면) 그제서야 보이는 창을 연다.
+    interactive=True는 명시적 재인증이므로 headless 단계를 생략하고 창부터 연다.
     반환: 성공 True / 타임아웃 False.
     """
     from playwright.sync_api import sync_playwright
     base = base.rstrip("/")
     with sync_playwright() as p:
         # ① 창 없이 — 인증서 자동이면 여기서 끝(사용자는 아무 창도 못 본다).
-        if _login_attempt(p, base, store, service, headless=True,
+        if not interactive and _login_attempt(p, base, store, service, headless=True,
                           timeout=min(HEADLESS_LOGIN_SECS, timeout), poll=poll, paths=paths):
             return True
         # ② 자동으로 안 됐다 → 사람 입력이 필요하니 보이는 창을 연다.

@@ -1147,12 +1147,12 @@ def _login_in_background(service):
     try:
         from app.auth.sso_session import login_wait
         service, (_name, base, paths) = _login_target(service)
-        succeeded = login_wait(base, _client.sso_store(), service=service, timeout=300, paths=paths)
+        succeeded = login_wait(base, _client.sso_store(), service=service, timeout=300, paths=paths, interactive=True)
         if succeeded:
             _client.reset_provider()
-    except Exception:
-        # The caller reads auth state separately. Never expose cookies, URLs or browser errors.
-        pass
+    except Exception as error:
+        from app.infra.runtime_diagnostics import record_failure
+        record_failure("sso-login", error)  # Type/frames/resource counters only; no cookies or raw exception text.
     finally:
         _login_requests.complete(service, succeeded, attempt_id)
 
