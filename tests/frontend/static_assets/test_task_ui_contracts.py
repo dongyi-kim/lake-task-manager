@@ -126,7 +126,7 @@ def test_mytasks_streams_leaf_models_and_hydrates_groups_without_stale_filter_ov
     assert '"&deferred=1"' in api
     assert "myTasksStream: (opts, onEvent, signal)" in api
     assert "myTasksEpicMeta: (keys, revalidate = false)" in api
-    epic_api = api[api.index("myTasksEpicMeta: (keys, revalidate = false)"):api.index("search: (q, scope, only)")]
+    epic_api = api[api.index("myTasksEpicMeta: (keys, revalidate = false)"):api.index("\n  search:")]
     assert "return req(" in epic_api
     assert "get(" not in epic_api
     assert ".filter(Boolean))).sort()" in epic_api
