@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -61,9 +62,16 @@ FORMAT_SELECTORS = {
 
 
 def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    # Some Windows ephemeral ranges include Chromium-blocked ports (for example10080).
+    for _ in range(128):
+        with socket.socket() as sock:
+            port = 49152 + secrets.randbelow(16384)
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError('No free browser-safe fixture port')
 
 
 def _wait_http(url: str, proc: subprocess.Popen, timeout: float = 30) -> None:
@@ -153,11 +161,12 @@ def editor_browser(request, tmp_path):
             page.set_default_timeout(20_000)
             errors: list[str] = []
             capacity_refusals: dict[str, list[str]] = {}
+            request.node.editor_pending_read_retries = capacity_refusals
             recovered_refusals = []
             page.on("pageerror", lambda exc: errors.append(str(exc)[:400]))
             def response_error(response):
-                # Safe reads explicitly retry admission refusals. Keep every
-                # refusal as an error until that exact GET URL really recovers.
+                # Safe reads retry admission refusals and invalidated snapshots. Keep
+                # each response as an error until that exact GET URL really recovers.
                 if 200 <= response.status < 300 and response.request.method == "GET":
                     for error in capacity_refusals.pop(response.url, []):
                         errors.remove(error)
@@ -170,13 +179,16 @@ def editor_browser(request, tmp_path):
                     detail = ""
                 error = f"HTTP {response.status} {response.url} {detail}"
                 errors.append(error)
-                if response.status == 429 and response.request.method == "GET":
+                if response.status in (429, 503) and response.request.method == "GET":
                     try:
                         payload = response.json()
                     except Exception:
                         return
-                    if (payload.get("code") == "request_capacity" and payload.get("executed") is False
-                            and payload.get("retryable") is True):
+                    admission_retry = (response.status == 429 and payload.get("code") == "request_capacity"
+                                       and payload.get("executed") is False)
+                    snapshot_retry = (response.status == 503 and payload.get("code") == "query_state_changed"
+                                      and payload.get("needLogin") is False and not payload.get("uncertain"))
+                    if (admission_retry or snapshot_retry) and payload.get("retryable") is True:
                         capacity_refusals.setdefault(response.url, []).append(error)
             page.on("response", response_error)
             try:

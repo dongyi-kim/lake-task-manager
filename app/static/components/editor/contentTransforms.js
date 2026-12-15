@@ -1,4 +1,5 @@
 // Editor-only normalization between Jira-rendered HTML and TipTap's document model.
+import { markdownEditorHtml } from './editorMarkdown.js';
 
 const SEC_ONELINE = /^\s*={3,}\s*(.+?)\s*={3,}\s*$/;
 const P_BLOCK = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
@@ -33,42 +34,46 @@ export function liftSections(html) {
   });
 }
 
-const CHECKBOX_PARAGRAPH = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
-const CHECKBOX_ITEM = /<input\b([^>]*)>\s*([\s\S]*?)(?=<input\b|$)/gi;
-
 export function liftCheckboxes(html) {
-  if (!html || !/<input[^>]*type=["']?\s*checkbox/i.test(html)) return html;
-  return html.replace(CHECKBOX_PARAGRAPH, (paragraph, inner) => {
-    if (!/<input[^>]*type=["']?\s*checkbox/i.test(inner)) return paragraph;
-    const items = [];
-    let match;
-    CHECKBOX_ITEM.lastIndex = 0;
-    while ((match = CHECKBOX_ITEM.exec(inner)) !== null) {
-      const attrs = match[1] || "";
-      if (!/type=["']?\s*checkbox/i.test(attrs)) continue;
-      const checked = /\bchecked\b/i.test(attrs);
-      const text = (match[2] || "").replace(/(?:<br\s*\/?>|\s)+$/i, "");
-      items.push('<li data-checked="' + (checked ? "true" : "false")
-        + '" data-type="taskItem"><label><input type="checkbox"'
-        + (checked ? ' checked="checked"' : "")
-        + '><span></span></label><div><p>' + text + "</p></div></li>");
-    }
-    return items.length
-      ? '<ul data-type="taskList">' + items.join("") + "</ul>"
-      : paragraph;
-  });
+  if (!html || !/<input\b/i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  for (const paragraph of doc.querySelectorAll('p')) {
+    if (paragraph.closest('pre, code, ul[data-type="taskList"]')) continue;
+    const inputs = [...paragraph.querySelectorAll('input[type="checkbox"]')];
+    if (!inputs.length) continue;
+    const fragment = doc.createDocumentFragment(), list = doc.createElement('ul');
+    list.dataset.type = 'taskList';
+    const range = doc.createRange();
+    range.setStart(paragraph, 0); range.setEndBefore(inputs[0]);
+    const prefix = paragraph.cloneNode(false); prefix.append(range.cloneContents());
+    if (prefix.textContent.trim() || prefix.querySelector('img,a')) fragment.append(prefix);
+    inputs.forEach((input, index) => {
+      const item = doc.createElement('li'), body = doc.createElement('p');
+      item.dataset.type = 'taskItem'; item.dataset.checked = String(input.hasAttribute('checked'));
+      range.setStartAfter(input);
+      if (inputs[index + 1]) range.setEndBefore(inputs[index + 1]);
+      else range.setEnd(paragraph, paragraph.childNodes.length);
+      body.append(range.cloneContents());
+      while (body.lastChild?.nodeName === 'BR') body.lastChild.remove();
+      item.append(body); list.append(item);
+    });
+    fragment.append(list); paragraph.replaceWith(fragment);
+  }
+  return doc.body.innerHTML;
 }
 
-const AI_TASK_ITEM = /<li\b([^>]*?)data-checked=["']?(true|false)["']?([^>]*)>([\s\S]*?)<\/li>/gi;
-
 export function normalizeAiHtml(html) {
-  return String(html || "").replace(AI_TASK_ITEM, (match, before, checked, after, body) => {
-    if (/data-type=["']?taskItem/i.test(before + after)) return match;
-    const active = String(checked).toLowerCase() === "true";
-    const inner = /<(p|div|ul|ol)\b/i.test(body) ? body : "<p>" + body.trim() + "</p>";
-    return '<li data-checked="' + (active ? "true" : "false")
-      + '" data-type="taskItem"><label><input type="checkbox"'
-      + (active ? ' checked="checked"' : "")
-      + "><span></span></label><div>" + inner + "</div></li>";
-  });
+  html = String(html || '');
+  if (!/<[a-z][\w:-]*(?:\s|>)/i.test(html)) html = markdownEditorHtml(html) || html;
+  const doc = new DOMParser().parseFromString(liftCheckboxes(html), 'text/html');
+  for (const item of doc.querySelectorAll('li[data-checked]')) {
+    if (item.closest('pre, code')) continue;
+    item.dataset.type = 'taskItem';
+    item.dataset.checked = String(item.dataset.checked).toLowerCase() === 'true' ? 'true' : 'false';
+    if (item.parentElement?.tagName === 'UL') item.parentElement.dataset.type = 'taskList';
+    if (!item.querySelector('p, div')) {
+      const body = doc.createElement('p'); body.append(...item.childNodes); item.append(body);
+    }
+  }
+  return doc.body.innerHTML;
 }

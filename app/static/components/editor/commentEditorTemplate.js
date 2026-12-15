@@ -8,6 +8,13 @@ const COMMENT_EDITOR_TEMPLATE = `
     </div>
     <template v-else>
       <div class="cmt-tb" v-show="ready">
+        <select v-if="kind === 'description'" class="tb-b" aria-label="본문 포맷"
+                title="본문 포맷 — 작성 중인 내용이 있으면 뒤에 추가합니다"
+                :disabled="readOnly || busy || aiBusy || draftConflict || mutationPending || !!submitMutationId"
+                v-model="descriptionFormat" @change="applyDescriptionTemplate(descriptionFormat)">
+          <option disabled value="">본문 포맷</option>
+          <option v-for="format in descriptionFormats" :key="format.key" :value="format.key">{{ format.label }}</option>
+        </select>
         <button v-if="kind === 'confluence'" type="button" class="tb-b" @click="openConfluenceMacro()" title="Confluence 매크로 삽입">매크로</button>
         <button type="button" class="tb-b" :class="{on:active('bold')}" @click="tbBold" title="굵게"><b>B</b></button>
         <button type="button" class="tb-b" :class="{on:active('italic')}" @click="tbItalic" title="기울임"><i>I</i></button>

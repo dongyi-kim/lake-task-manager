@@ -9,7 +9,7 @@ description: LTM MCP로 특정 티켓에 댓글을 작성하거나 기존 댓글
 
 ## 필요한 참고 문서
 
-- [한국어 작성과 검수](references/korean-writing.md): 원문 주장과 확인한 사실, 진행·완료·보류 구분.
+- [표현과 사실 검수](references/korean-writing.md): 에이전트 생성 댓글은 게시 전 humanize 스킬로 표현을 다듬고 원문 주장과 사실, 진행·완료·보류·체크 상태를 보존한다.
 
 - [제출 전 초안 검토](references/draft-review.md): 첨부 업로드 전 검토와 기존 승인 재사용.
 - [작성 형식](references/content-format.md): HTML·표·체크리스트·코드·첨부 이미지. 영역 구분은 본문 전용이다.

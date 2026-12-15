@@ -202,6 +202,7 @@ def _create_controls(page, editor, surface, upload):
 
 
 def _assert_controls(scope, *, editing=False):
+    from playwright.sync_api import expect
     for selector, sentinel in [("strong", "UI-BOLD"), ("em", "UI-ITALIC"), ("s,del,strike", "UI-STRIKE"),
                                ("code", "UI-INLINE"), ("h1", "UI-H1"), ("h2", "UI-H2"), ("h3", "UI-H3"),
                                ("ul li", "UI-BULLET"), ("ol li", "UI-ORDERED"), ("blockquote", "UI-QUOTE"),
@@ -231,7 +232,8 @@ def _assert_controls(scope, *, editing=False):
     images = scope.locator(".img-wrap img" if editing else "img[src*='/api/img']")
     assert images.count() >= 2
     for image in images.all():
-        image.evaluate("img => new Promise(resolve => { if(img.complete) resolve(); else {img.onload=resolve;img.onerror=resolve;} })")
+        image.scroll_into_view_if_needed()
+        expect(image).to_have_js_property('complete', True, timeout=10_000)
         assert image.evaluate("img => img.naturalWidth > 0")
     for cell in scope.locator("table th, table td").all()[:3]:
         assert cell.evaluate("el => { const s=getComputedStyle(el); return parseFloat(s.borderTopWidth)>0 && s.borderTopStyle!=='none' && s.borderTopColor!=='rgba(0, 0, 0, 0)'; }")
