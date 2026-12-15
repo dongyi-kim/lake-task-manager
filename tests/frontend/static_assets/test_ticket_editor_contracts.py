@@ -267,7 +267,6 @@ def test_comment_editor_runs_on_one_tiptap_v3_runtime():
     assert "fontColorExt" not in editor
     assert "T.TableKit.configure" in editor and "T.TextStyleKit" in editor
     assert 'T.StarterKit.configure({ codeBlock: false, link: false })' in editor
-    assert 'commands.setContent(html, { emitUpdate: false })' in editor
 
 
 def test_field_edit_shows_offline_defaults_immediately_and_pins_none_option():

@@ -21,7 +21,9 @@ import { pushToast } from "../../lib/toast.js";
 import { agentApi } from "../../lib/agentApi.js";
 import { beginBusy } from "../../lib/uibusy.js";
 import AgentSettingsDialog from "./AgentSettingsDialog.js";
-import { liftCheckboxes, liftSections, normalizeAiHtml } from "../editor/contentTransforms.js";
+import { liftSections, normalizeAiHtml } from "../editor/contentTransforms.js";
+import { markdownEditorHtml } from "../editor/editorMarkdown.js";
+import { DESCRIPTION_FORMATS, descriptionTemplateMethods } from "../editor/descriptionTemplates.js";
 import {
   EDITOR_HEIGHT_KEY, EDITOR_HEIGHT_MIN, EDITOR_HEIGHT_MAX,
   loadEditorHeight, saveEditorHeight, validEditorHeight,
@@ -90,7 +92,7 @@ export default {
     readOnly(value) { if (this._ed && !this.busy) this._ed.setEditable(!value); },
     autoNumberHeadings() { if (this._ed) this._ed.view.dispatch(this._ed.state.tr.setMeta("headingNumbering", true)); },
   },
-  data() { return { ready: false, loadErr: "", busy: false, err: "", tick: 0, languages: [], confMacroDialog: null,
+  data() { return { ready: false, loadErr: "", busy: false, err: "", tick: 0, languages: [], confMacroDialog: null, descriptionFormat: '',
                     maximized: false, restored: false, draftError: "", draftFailure: null, draftConflict: false,
                     submitMutationId: "", pendingSubmitHtml: "",
                     // 인라인 모드에서 사용자가 끌어 정한 본문 높이(px). null = 기본값.
@@ -137,13 +139,14 @@ export default {
         mentionUsers: this.mentionUsers,
         placeholder: this.placeholder,
       }),
-      content: liftCheckboxes(this.sections ? liftSections(this.initial) : this.initial) || "",
+      content: normalizeAiHtml(this.sections ? liftSections(this.initial) : this.initial) || "",
       autofocus: true,
       editable: false,
       editorProps: {
         // 본문에 tkt-desc 를 부여 → 렌더된 댓글과 **같은 CSS**를 그대로 사용(인용·콜아웃 등 일치).
         // 에디터 전용 규칙(.cmt-ed-host .ProseMirror …)이 더 구체적이라 필요한 곳만 덮어쓴다.
         attributes: { class: "tkt-desc" },
+        transformPastedHTML: html => self.kind === 'agentchat' || self.kind === 'confluence' ? html : normalizeAiHtml(html),
         handlePaste: (view, event) => {
           const cd = event.clipboardData;
           const html = cd && cd.getData && cd.getData("text/html");
@@ -158,6 +161,11 @@ export default {
           // Plain-text fallbacks must not discard the richer HTML alternative.
           // Continue through file handling for mixed HTML + pasted-image payloads.
           const textOnly = !String(html || "").trim();
+          const structural = self.kind !== 'agentchat' && self.kind !== 'confluence' && textOnly && markdownEditorHtml(txt);
+          if (structural) {
+            self._ed.chain().focus().insertContent(normalizeAiHtml(structural)).run();
+            event.preventDefault(); return true;
+          }
           const pastedCode = self.kind !== "agentchat" && textOnly && fencedCodeNodes(txt);
           if (pastedCode) {
             self._ed.chain().focus().insertContent(pastedCode).run();
@@ -230,6 +238,7 @@ export default {
     this._baseHtml = this._ed.getHTML();
     await this.restoreDraft();
     if (this._dead) return;
+    this.initializeDescriptionTemplate();
     this._ed.setEditable(!this.readOnly);                         // 이전에 쓰다 만 내용 복원
     if (this.headingNumbering) this._ed.view.dispatch(this._ed.state.tr.setMeta("headingNumbering", true));
     // renderer reload/page hide는 Vue unmount보다 먼저 일어날 수 있다. 입력 debounce(700ms)가
@@ -259,6 +268,7 @@ export default {
     try { if (this._ed) this._ed.destroy(); } catch (e) { /* noop */ }
   },
   computed: {
+    descriptionFormats: () => DESCRIPTION_FORMATS,
     STYLES: () => STYLES,
     FONTS: () => FONTS,
     COLORS: () => COLORS,
@@ -296,6 +306,7 @@ export default {
     },
   },
   methods: {
+    ...descriptionTemplateMethods,
     jumpToHeading(id) { this._outline?.jump(id); },
     openConfluenceMacro(name = "expand", position = null) {
       if (this.kind !== "confluence" || this.readOnly || this.busy) return;
@@ -514,7 +525,7 @@ export default {
       }
     },
     htmlNow() {
-      try { return this._ed ? this._ed.getHTML() : ""; } catch (e) { return ""; }
+      try { return this.htmlValue(); } catch (e) { return ""; }
     },
     hasBody() {
       const h = this.htmlNow();
@@ -697,14 +708,14 @@ export default {
     focus() { try { if (this._ed) this._ed.commands.focus(); } catch (_) { /* noop */ } },
     // Creation dialogs use this snapshot in the initial create request. Keep the editor
     // implementation private and expose only the serializable value and pending state.
-    htmlValue() { return this._ed ? this._ed.getHTML() : ""; },
+    htmlValue() { return this._ed && !this.isDescriptionTemplate() ? this._ed.getHTML() : ""; },
     hasPendingUploads() { return !!(this._pending && this._pending.size); },
     async submit() {
       if (this.busy || !this.ready || this.draftConflict || !this._ed) return;
       // An uncertain retry must send byte-for-byte the same logical body used by the first POST.
       // The visible editor can be reconstructed from a draft, but async badge/title enrichment
       // must not silently change the receipt fingerprint between attempts.
-      let html = this.pendingSubmitHtml || this._ed.getHTML();
+      let html = this.pendingSubmitHtml || this.htmlValue();
       // 안전망 — 앱 주소로 남은 티켓 링크(붙여넣기가 health 응답보다 빨랐던 경우)는 실 Jira 주소로.
       // 저장된 댓글은 다른 사람도 읽는다: localhost 링크로 남기면 안 된다.
       const jiraOrigin = await jiraBase();

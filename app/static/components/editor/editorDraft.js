@@ -4,6 +4,7 @@ import { newMutationId } from "../../lib/mutationId.js";
 import { pushToast } from "../../lib/toast.js";
 import { api } from "../../lib/api.js";
 import { userFacingFailure } from '../../lib/requestFailure.js';
+import { normalizeAiHtml } from './contentTransforms.js';
 
 export const editorDraftMethods = {
     draftKey() { return this._resolvedDraftKey || null; },
@@ -19,11 +20,12 @@ export const editorDraftMethods = {
     },
     async flushDraft() {
       if (!this._ed || this._dead || this._draftFinished || this.draftConflict) return true;
+      const scaffold = !!this.isDescriptionTemplate?.();
       const scope = this.draftScopeName();
       if (!scope) return true;
       clearTimeout(this._dt); this._dt = null;
-      let html = this._ed.getHTML();
-      const text = (this._ed.getText() || "").trim();
+      let html = scaffold ? '' : this._ed.getHTML();
+      const text = scaffold ? '' : (this._ed.getText() || "").trim();
       const imgs = [];
       for (const [url, info] of this._pending) {
         if (!html.includes(url)) continue;
@@ -40,7 +42,7 @@ export const editorDraftMethods = {
       const write = (async () => {
         const k = this._resolvedDraftKey || await resolveDraftKey(scope);
         this._resolvedDraftKey = k;
-        if ((empty && !this.initial) || (html === this._baseHtml && !this.submitMutationId)) await clearDraft(k);
+        if (scaffold || (empty && !this.initial) || (html === this._baseHtml && !this.submitMutationId)) await clearDraft(k);
         else await saveDraft(k, record);
       })();
       this._draftWrite = write;
@@ -87,7 +89,7 @@ export const editorDraftMethods = {
                                  uploadMutationId: im.uploadMutationId || "", draftToken: im.token });
         html = html.split(im.token).join(url);
       }
-      this._ed.commands.setContent(html, { emitUpdate: false });
+      this._ed.commands.setContent(normalizeAiHtml(html), { emitUpdate: false });
       this.restored = true;
     },
     restoreConflictingDraft() {
